@@ -96,15 +96,10 @@ class BridgeEngine:
         """Load a plugin by name using entry points or direct import."""
         try:
             entry_point = None
-            if hasattr(importlib.metadata.entry_points, "select"):
-                eps = importlib.metadata.entry_points().select(group="chatto_bridge.plugins")
-                entry_point = eps.get(name)
-            else:
-                eps_list = importlib.metadata.entry_points().get("chatto_bridge.plugins", [])
-                for ep in eps_list:
-                    if ep.name == name:
-                        entry_point = ep
-                        break
+            for ep in importlib.metadata.entry_points().select(group="chatto_bridge.plugins"):
+                if ep.name == name:
+                    entry_point = ep
+                    break
             if entry_point is not None:
                 factory = entry_point.load()
                 return factory()
