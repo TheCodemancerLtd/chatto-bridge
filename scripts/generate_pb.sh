@@ -10,7 +10,8 @@
 # during Chatto's 0.5.0 event-sourcing cutover (ADR-034). The old
 # `proto/chatto/core/v1` path no longer exists upstream.
 #
-# Requires `protoc`, `curl`, and `jq` on PATH. Idempotent — safe to re-run.
+# Requires `protoc`, `curl`, and `jq` on PATH. Idempotent — safe to re-run:
+# the vendored proto tree and generated bindings are wiped and rebuilt.
 
 set -euo pipefail
 
@@ -35,6 +36,7 @@ if [ -z "${FILE_PATHS}" ]; then
     exit 1
 fi
 
+rm -rf "${PROTO_DIR}"
 mkdir -p "${PROTO_DIR}"
 while IFS= read -r path; do
     # Strip the leading "proto/" so files land under ${PROTO_DIR}/chatto/...
@@ -46,12 +48,33 @@ while IFS= read -r path; do
     echo "  ${dest}"
 done <<< "${FILE_PATHS}"
 
+# Third-party dependency: Buf validation annotations, only if any fetched
+# proto imports them.
+if grep -rq '"buf/validate/validate.proto"' "${PROTO_DIR}" \
+    && [ ! -f "${PROTO_DIR}/buf/validate/validate.proto" ]; then
+    echo "Fetching buf/validate/validate.proto"
+    mkdir -p "${PROTO_DIR}/buf/validate"
+    curl -fsSL \
+        "https://raw.githubusercontent.com/bufbuild/protovalidate/main/proto/protovalidate/buf/validate/validate.proto" \
+        -o "${PROTO_DIR}/buf/validate/validate.proto"
+fi
+
 echo "Generating Python bindings into ${OUT_DIR}"
+rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
+
+# Well-known types (google/protobuf/*.proto) live next to the system protoc.
+EXTRA_PROTO_PATHS=()
+if [ -d /usr/include/google/protobuf ]; then
+    EXTRA_PROTO_PATHS+=(--proto_path=/usr/include)
+fi
+
+mapfile -t PROTO_FILES < <(find "${PROTO_DIR}" -name '*.proto')
 protoc \
     --proto_path="${PROTO_DIR}" \
+    "${EXTRA_PROTO_PATHS[@]}" \
     --python_out="${OUT_DIR}" \
-    $(find "${PROTO_DIR}" -name '*.proto')
+    "${PROTO_FILES[@]}"
 
 # Ensure every generated directory is an importable package.
 find "${OUT_DIR}" -type d -exec touch {}/__init__.py \;
