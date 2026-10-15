@@ -6,10 +6,13 @@ listener does the routing:
 
     RoomEvent.room_id  ── BridgeMap ──▶  Discord channel
 
-For MVP, only `message_posted` is bridged as a webhook-authored message so
-that the Chatto author's display name and avatar carry over. Edits and
-reactions are logged but not yet mirrored — the switch statement is the
-place to add them.
+Chatto's `message_posted` event carries no plaintext body (the text travels in
+a separately published, per-user-encrypted `MessageBodyEvent`), so this cog
+fetches the decrypted message through Chatto's ConnectRPC API as the bot
+account instead: `event.raw.id` ──▶ `ChattoClient.get_message()`.
+
+Edits and reactions are logged but not yet mirrored — the switch statement is
+the place to add them.
 """
 
 from __future__ import annotations
@@ -33,8 +36,9 @@ class ChattoToDiscord(commands.Cog):
         # Cache one webhook per Discord channel so we don't hit the API on
         # every forwarded message.
         self._webhooks: dict[int, discord.Webhook] = {}
-        # Cache Chatto user_id -> display name lookups.
-        self._authors: dict[str, str] = {}
+        # Chatto user id of the bridge's own bot account, resolved lazily.
+        # Used to avoid echoing bridged Discord messages back into Discord.
+        self._self_user_id: str | None = None
 
     @commands.Cog.listener()
     async def on_chatto_room_event(self, event: RoomEvent) -> None:
@@ -53,60 +57,73 @@ class ChattoToDiscord(commands.Cog):
             log.debug("unhandled event_type=%s room=%s", event.event_type, event.room_id)
 
     async def _forward_message_posted(self, channel_id: int, event: RoomEvent) -> None:
-        # Since Chatto 0.5.0 (event-sourcing cutover, ADR-034) the NATS
-        # `message_posted` payload is a thin hint: the message body lives in a
-        # separate encrypted `MessageBodyEvent` and is NOT on the wire here.
-        # Hydrate the full message (body included, decrypted server-side for
-        # us) through the ConnectRPC API — same strategy chattolib's Bot uses.
-        envelope_id = getattr(event.raw, "id", "") or ""
-        if not envelope_id:
-            return
-        try:
-            msg = await self.bot.chatto.get_message(event.room_id, envelope_id)
-        except Exception:
-            log.exception("failed to hydrate message %s in room %s", envelope_id, event.room_id)
-            return
-        if msg is None or not msg.body:
+        event_id = getattr(event.raw, "id", None)
+        if not event_id:
+            log.warning("message_posted without envelope id, skipping")
             return
 
-        body = msg.body
-        author_display = await self._author_display(msg.actor_id)
-        if not author_display:
-            author_display = "chatto"
+        try:
+            message = await self.bot.engine.chatto.get_message(event.room_id, event_id)
+        except Exception:
+            log.exception("failed to fetch message %s/%s via API", event.room_id, event_id)
+            return
+
+        if message is None:
+            log.warning("get_message returned nothing for %s/%s", event.room_id, event_id)
+            return
+
+        if await self._is_own_message(message.actor_id):
+            log.debug("skipping echo of the bridge's own message %s", event_id)
+            return
+
+        body = (message.body or "").strip()
+        if not body:
+            log.debug("message %s has no text body, skipping", event_id)
+            return
 
         webhook = await self._get_webhook(channel_id)
         if webhook is None:
             log.warning("no webhook available for channel %s", channel_id)
             return
 
+        author_display = await self._display_name(message.actor_id)
+
         try:
-            await webhook.send(content=body, username=str(author_display))
+            await webhook.send(content=body, username=author_display)
+            log.info("forwarded chatto message %s to channel %s", event_id, channel_id)
         except discord.HTTPException:
             log.exception("failed to forward chatto message to discord")
 
-    async def _author_display(self, user_id: str) -> str | None:
-        """Resolve an author's display name via the Chatto directory API.
+    async def _is_own_message(self, actor_id: str) -> bool:
+        """True when the actor is the bridge's own Chatto bot account."""
+        if self._self_user_id is None:
+            try:
+                me = await self.bot.engine.chatto.me()
+                self._self_user_id = getattr(me, "id", None) or ""
+            except Exception:
+                log.debug("could not resolve the bridge's own chatto user id", exc_info=True)
+                self._self_user_id = ""
+        return bool(self._self_user_id) and actor_id == self._self_user_id
 
-        The NATS event payloads never carried display names reliably after
-        the 0.5.0 cutover, so we look the author up (cached per user).
-        """
-        if not user_id:
-            return None
-        cached = self._authors.get(user_id)
-        if cached is not None:
-            return cached
+    async def _display_name(self, actor_id: str) -> str:
+        """Best-effort display name for a Chatto user id."""
+        if not actor_id:
+            return "chatto"
         try:
-            members = await self.bot.chatto.batch_get_users([user_id])
+            members = await self.bot.engine.chatto.batch_get_users([actor_id])
         except Exception:
-            log.warning("failed to resolve chatto user %s", user_id)
-            return None
-        for member in members:
-            if member.user is not None and member.user.id == user_id:
-                name = member.user.display_name or member.user.login or None
-                if name:
-                    self._authors[user_id] = name
-                return name
-        return None
+            log.debug("could not resolve display name for %s", actor_id, exc_info=True)
+            return actor_id
+        if not members:
+            return actor_id
+        member = members[0]
+        user = getattr(member, "user", None)
+        if user is not None:
+            for attr in ("display_name", "login", "id"):
+                value = getattr(user, attr, None)
+                if value:
+                    return str(value)
+        return actor_id
 
     async def _get_webhook(self, channel_id: int) -> discord.Webhook | None:
         cached = self._webhooks.get(channel_id)
