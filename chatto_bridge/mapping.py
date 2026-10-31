@@ -4,6 +4,9 @@ Supports one-to-many: one Chatto room bridges to channels on multiple
 platforms.  The initial mapping is loaded from the ``BRIDGE_MAP`` env var
 (parsed by ``CoreConfig``) and can be mutated at runtime.  When a database
 path is provided, the map is persisted to SQLite on every mutation.
+
+A small ``settings`` key-value store lives in the same database for
+runtime-togglable options (e.g. ``forward_bots``).
 """
 
 from __future__ import annotations
@@ -14,13 +17,13 @@ from threading import RLock
 
 log = logging.getLogger(__name__)
 
-
 class Persistence:
-    """SQLite-backed storage for the bridge map.
+    """SQLite-backed storage for the bridge map and settings.
 
     Schema:
         bridges (room_id TEXT, platform TEXT, channel_id TEXT,
                  PRIMARY KEY (room_id, platform))
+        settings (key TEXT PRIMARY KEY, value TEXT)
         UNIQUE INDEX on (platform, channel_id)
 
     Accepts ``":memory:"`` for testing.
@@ -64,13 +67,12 @@ class Persistence:
                     "CREATE UNIQUE INDEX IF NOT EXISTS bridges_channel_unique "
                     "ON bridges (platform, channel_id)"
                 )
-                return
-
-            # Table exists with correct schema, just ensure index
-            self._conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS bridges_channel_unique "
-                "ON bridges (platform, channel_id)"
-            )
+            else:
+                # Table exists with correct schema, just ensure index
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS bridges_channel_unique "
+                    "ON bridges (platform, channel_id)"
+                )
         else:
             # Table doesn't exist — create with new schema
             self._conn.execute(
@@ -83,6 +85,11 @@ class Persistence:
                 "ON bridges (platform, channel_id)"
             )
 
+        # Settings store (separate from bridges; always ensured)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
+        )
+
     def load_bridges(self) -> dict[tuple[str, str], str | int]:
         rows = self._conn.execute("SELECT room_id, platform, channel_id FROM bridges").fetchall()
         result: dict[tuple[str, str], str | int] = {}
@@ -90,6 +97,17 @@ class Persistence:
             cid: str | int = int(channel_id) if _is_int(channel_id) else channel_id
             result[(room_id, platform)] = cid
         return result
+
+    def load_settings(self) -> dict[str, str]:
+        rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
+        return {key: value for key, value in rows}
+
+    def set_setting(self, key: str, value: str) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            (key, value),
+        )
+        self._conn.commit()
 
     def upsert_bridge(self, room_id: str, platform: str, channel_id: str | int) -> None:
         self._conn.execute(
@@ -122,10 +140,8 @@ class Persistence:
     def close(self) -> None:
         self._conn.close()
 
-
 def _is_int(value: str) -> bool:
     return value.isdigit()
-
 
 class BridgeMap:
     def __init__(
@@ -141,8 +157,10 @@ class BridgeMap:
             persisted = self._persist.load_bridges()
             if persisted:
                 log.info("loaded %d bridge map entries from %s", len(persisted), path)
+            settings = self._persist.load_settings()
         else:
             persisted = {}
+            settings = {}
 
         # Env var takes precedence
         if bridge_map:
@@ -152,6 +170,7 @@ class BridgeMap:
         self._platform_channel_to_room: dict[tuple[str, str | int], str] = {
             (platform, channel): room for (room, platform), channel in persisted.items()
         }
+        self._settings: dict[str, str] = settings
 
     # -- persistence --------------------------------------------------------
 
@@ -181,6 +200,21 @@ class BridgeMap:
     def close(self) -> None:
         if self._persist is not None:
             self._persist.close()
+
+    # -- settings -----------------------------------------------------------
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._lock:
+            return self._settings.get(key, default)
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock:
+            self._settings[key] = value
+            if self._persist is not None:
+                try:
+                    self._persist.set_setting(key, value)
+                except Exception:
+                    log.exception("failed to persist setting %s=%s", key, value)
 
     # -- lookup -------------------------------------------------------------
 

@@ -133,13 +133,26 @@ class ChattoToDiscord(commands.Cog):
         if not isinstance(channel, discord.TextChannel):
             return None
         for existing in await channel.webhooks():
-            if existing.name == WEBHOOK_NAME:
+            if existing.name != WEBHOOK_NAME:
+                continue
+            if existing.token:
                 self._webhooks[channel_id] = existing
                 return existing
-        created = await channel.create_webhook(name=WEBHOOK_NAME)
+            # Webhooks from channel.webhooks() can come back without their
+            # token, which makes them unusable for sending. Remove it and
+            # create a fresh one below, which does return a token.
+            log.info("replacing tokenless webhook %s in channel %s", existing.id, channel_id)
+            try:
+                await existing.delete(reason="chatto-bridge: replace tokenless webhook")
+            except discord.HTTPException:
+                log.exception("could not delete tokenless webhook %s", existing.id)
+        try:
+            created = await channel.create_webhook(name=WEBHOOK_NAME)
+        except discord.HTTPException:
+            log.exception("could not create webhook in channel %s", channel_id)
+            return None
         self._webhooks[channel_id] = created
         return created
-
 
 async def setup(bot: ChattoBridgeBot) -> None:
     await bot.add_cog(ChattoToDiscord(bot))

@@ -16,13 +16,14 @@ log = logging.getLogger(__name__)
 
 _DISCOVERY_TIMEOUT = 30
 _MAX_RETRIES = 3
-_ULID_RE = re.compile(r"^[0-2ACJEPHTNPZMRGV5DFKRWXSH36789]{26}$", re.IGNORECASE)
+_ULID_RE = re.compile(r"^[0-2ACJEPHTNPZMRGV5DFKRWXSH36789]{10,30}$", re.IGNORECASE)
 
 
 class Admin(commands.Cog):
     bridge_group = app_commands.Group(
         name="bridge",
         description="Manage the Discord ↔ Chatto bridge.",
+        #comment below to access command without manage_server permisison
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
@@ -100,13 +101,35 @@ class Admin(commands.Cog):
             )
             return
 
-        # Filter: exclude archived, apply search
-        candidates = [r for r in rooms if not r.room.archived and r.room.kind != "ROOM_KIND_DM"]
-        if search:
-            search_lower = search.lower()
-            candidates = [r for r in candidates if search_lower in r.room.name.lower()]
+        total = len(rooms)
+        candidates = []
+        for entry in rooms:
+            room = getattr(entry, "room", None)
+            if room is None:
+                log.warning("room entry has no .room attribute: %r", entry)
+                continue
+            if getattr(room, "archived", False):
+                continue
+            if getattr(room, "kind", None) == "ROOM_KIND_DM":
+                continue
+            candidates.append(entry)
+
+        log.info(
+            "room picker: %d returned, %d after filter (search=%r, user=%s, channel=%s)",
+            total,
+            len(candidates),
+            search,
+            interaction.user.id,
+            channel_id,
+        )
 
         if not candidates:
+            log.warning(
+                "room picker: nothing usable (total=%d, search=%r, channel=%s)",
+                total,
+                search,
+                channel_id,
+            )
             label = f"matching '{search}'" if search else "available"
             await interaction.followup.send(
                 f"No {label} rooms found.",
@@ -192,6 +215,32 @@ class Admin(commands.Cog):
             return
         lines = [f"- `{room}` ↔ <#{channel}>" for room, _platform, channel in entries]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @bridge_group.command(
+        name="forward_bots",
+        description="Toggle mirroring other apps/webhooks into Chatto.",
+    )
+    @app_commands.describe(
+        state="Omit to show the current setting, or set true/false"
+    )
+
+    async def forward_bots(
+        self,
+        interaction: discord.Interaction,
+        state: bool | None = None,
+    ) -> None:
+        if state is None:
+            current = self.bot.bridge_map.get_setting("forward_bots", "off") == "on"
+            await interaction.response.send_message(
+                f"Forwarding other apps/webhooks is currently **{'ON' if current else 'OFF'}**.",
+                ephemeral=True,
+            )
+            return
+        self.bot.bridge_map.set_setting("forward_bots", "on" if state else "off")
+        await interaction.response.send_message(
+            f"Forwarding other apps/webhooks is now **{'ON' if state else 'OFF'}**.",
+            ephemeral=True,
+        )
 
 
 async def setup(bot: ChattoBridgeBot) -> None:

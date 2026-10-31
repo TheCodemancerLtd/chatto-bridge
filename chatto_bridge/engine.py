@@ -13,7 +13,7 @@ import importlib.metadata
 import logging
 from typing import TYPE_CHECKING
 
-from chattolib import ChattoClient
+from chattolib import ChattoAuthError, ChattoClient
 
 from chatto_bridge.config import CoreConfig
 from chatto_bridge.mapping import BridgeMap
@@ -142,6 +142,10 @@ class BridgeEngine:
         """Post a message to Chatto."""
         try:
             await self.chatto.post_message(room_id=room_id, body=body)
+        except ChattoAuthError:
+            # Bot keys do not expire, so an auth failure means the key was
+            # revoked or is wrong: nothing to retry, surface it loudly.
+            log.error("chatto rejected the bot key while posting to room %s", room_id)
         except Exception:
             log.exception("failed to post to chatto room %s", room_id)
 
