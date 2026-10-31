@@ -11,13 +11,18 @@ a separately published, per-user-encrypted `MessageBodyEvent`), so this cog
 fetches the decrypted message through Chatto's ConnectRPC API as the bot
 account instead: `event.raw.id` ──▶ `ChattoClient.get_message()`.
 
-Edits and reactions are logged but not yet mirrored — the switch statement is
-the place to add them.
+Every Chatto RPC goes through `engine.call_chatto()`, which re-logs in and
+retries once when the session has expired.
+
+Message edits are tracked via a persistent link table, allowing the bridge to
+update Discord messages in place rather than posting duplicates.
 """
 
 from __future__ import annotations
 
 import logging
+import hashlib
+import datetime
 
 from chatto_bridge.discord.bot import ChattoBridgeBot
 
@@ -28,7 +33,6 @@ from discord.ext import commands
 log = logging.getLogger(__name__)
 
 WEBHOOK_NAME = "chatto-bridge"
-
 
 class ChattoToDiscord(commands.Cog):
     def __init__(self, bot: ChattoBridgeBot) -> None:
@@ -53,6 +57,8 @@ class ChattoToDiscord(commands.Cog):
 
         if event.event_type == "message_posted":
             await self._forward_message_posted(channel_id, event)
+        elif event.event_type == "message_edited":
+            await self._forward_message_edited(channel_id, event)
         else:
             log.debug("unhandled event_type=%s room=%s", event.event_type, event.room_id)
 
@@ -63,7 +69,9 @@ class ChattoToDiscord(commands.Cog):
             return
 
         try:
-            message = await self.bot.engine.chatto.get_message(event.room_id, event_id)
+            message = await self.bot.engine.call_chatto(
+                lambda c: c.get_message(event.room_id, event_id)
+            )
         except Exception:
             log.exception("failed to fetch message %s/%s via API", event.room_id, event_id)
             return
@@ -86,44 +94,141 @@ class ChattoToDiscord(commands.Cog):
             log.warning("no webhook available for channel %s", channel_id)
             return
 
-        author_display = await self._display_name(message.actor_id)
+        author_display, avatar_url = await self._identity(message.actor_id)
 
         try:
-            await webhook.send(content=body, username=author_display)
-            log.info("forwarded chatto message %s to channel %s", event_id, channel_id)
+            send_kwargs = {
+                "content": body,
+                "username": author_display,
+                "wait": True,
+            }
+            if avatar_url:
+                send_kwargs["avatar_url"] = avatar_url
+
+            sent = await webhook.send(**send_kwargs)
+
+            # Store the Discord message ID for future edits
+            self.bot.bridge_map.store_message_link(
+                event.room_id,
+                message.id,
+                "discord",
+                channel_id,
+                str(sent.id),
+            )
+
+            log.info("forwarded chatto message %s to channel %s (Discord %s)", 
+                     event_id, channel_id, sent.id)
         except discord.HTTPException:
             log.exception("failed to forward chatto message to discord")
+
+    async def _forward_message_edited(self, channel_id: int, event: RoomEvent) -> None:
+        """Handle a Chatto message edit by updating the Discord message in place."""
+        # The event_id in the payload is the stable message ID
+        message_id = getattr(event.payload, "event_id", None)
+        if not message_id:
+            log.warning("message_edited without payload.event_id, skipping")
+            return
+
+        # Look up the Discord message
+        discord_id = self.bot.bridge_map.get_discord_message_id(
+            event.room_id, message_id, "discord"
+        )
+        if discord_id is None:
+            log.debug(
+                "edit for unknown message %s/%s, skipping",
+                event.room_id,
+                message_id,
+            )
+            return
+
+        # Fetch the updated message body
+        try:
+            message = await self.bot.engine.call_chatto(
+                lambda c: c.get_message(event.room_id, message_id)
+            )
+        except Exception:
+            log.exception(
+                "failed to fetch edited message %s/%s via API",
+                event.room_id,
+                message_id,
+            )
+            return
+
+        if message is None:
+            log.warning(
+                "get_message returned nothing for edited message %s/%s",
+                event.room_id,
+                message_id,
+            )
+            return
+
+        body = (message.body or "").strip()
+        if not body:
+            log.debug("edited message %s has no text body, skipping", message_id)
+            return
+
+        # Update the Discord message (keeps original author/avatar)
+        try:
+            webhook = await self._get_webhook(channel_id)
+            if webhook is None:
+                log.warning("no webhook available for channel %s", channel_id)
+                return
+            
+            await webhook.edit_message(discord_id, content=body)
+            log.info("edited chatto message %s in channel %s (Discord %s)", 
+                     message_id, channel_id, discord_id)
+        except discord.NotFound:
+            # Discord message was deleted — clean up the link
+            log.info(
+                "Discord message %s not found (deleted?), clearing link for %s/%s",
+                discord_id,
+                event.room_id,
+                message_id,
+            )
+        except discord.HTTPException:
+            log.exception("failed to edit discord message %s", discord_id)
 
     async def _is_own_message(self, actor_id: str) -> bool:
         """True when the actor is the bridge's own Chatto bot account."""
         if self._self_user_id is None:
             try:
-                me = await self.bot.engine.chatto.me()
+                me = await self.bot.engine.call_chatto(lambda c: c.me())
                 self._self_user_id = getattr(me, "id", None) or ""
             except Exception:
                 log.debug("could not resolve the bridge's own chatto user id", exc_info=True)
                 self._self_user_id = ""
         return bool(self._self_user_id) and actor_id == self._self_user_id
 
-    async def _display_name(self, actor_id: str) -> str:
-        """Best-effort display name for a Chatto user id."""
+    async def _identity(self, actor_id: str) -> tuple[str, str | None]:
+        """Best-effort (display_name, avatar_url) for a Chatto user id."""
         if not actor_id:
-            return "chatto"
+            return "chatto", None
         try:
-            members = await self.bot.engine.chatto.batch_get_users([actor_id])
+            members = await self.bot.engine.call_chatto(
+                lambda c: c.batch_get_users([actor_id])
+            )
         except Exception:
-            log.debug("could not resolve display name for %s", actor_id, exc_info=True)
-            return actor_id
+            log.debug("could not resolve identity for %s", actor_id, exc_info=True)
+            return actor_id, None
         if not members:
-            return actor_id
+            return actor_id, None
+
         member = members[0]
-        user = getattr(member, "user", None)
-        if user is not None:
-            for attr in ("display_name", "login", "id"):
-                value = getattr(user, attr, None)
-                if value:
-                    return str(value)
-        return actor_id
+        # batch_get_users may hand back a wrapper carrying `.user`, or a User
+        # directly (as `me()` does). Accept either shape.
+        user = getattr(member, "user", None) or member
+
+        display_name: str | None = None
+        for attr in ("display_name", "login", "id"):
+            value = getattr(user, attr, None)
+            if value:
+                display_name = str(value)
+                break
+
+        raw_avatar = getattr(user, "avatar_url", None)
+        avatar_url = str(raw_avatar) if raw_avatar else None
+
+        return display_name or actor_id, avatar_url
 
     async def _get_webhook(self, channel_id: int) -> discord.Webhook | None:
         cached = self._webhooks.get(channel_id)

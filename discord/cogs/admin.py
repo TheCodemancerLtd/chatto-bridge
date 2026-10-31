@@ -92,7 +92,7 @@ class Admin(commands.Cog):
         search: str | None,
     ) -> None:
         try:
-            rooms = await self.bot.chatto.list_rooms()
+            rooms = await self.bot.engine.call_chatto(lambda c: c.list_rooms())
         except Exception:
             log.exception("list_rooms failed")
             await interaction.followup.send(

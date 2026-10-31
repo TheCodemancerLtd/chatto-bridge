@@ -3,6 +3,11 @@
 Owns the Chatto client and bridge map. Plugins register inbound messages
 through `register_inbound()` and receive outbound dispatch through
 `send_outbound()` on the plugin.
+
+Every Chatto RPC goes through `call_chatto()`, the single choke point for
+talking to the server. chattolib >= 0.5.0b5 is bot-only: the bot key is a
+long-lived bearer token, so there is no session to refresh — an auth
+failure means the key is wrong or was revoked and is surfaced as such.
 """
 
 from __future__ import annotations
@@ -11,7 +16,8 @@ import asyncio
 import importlib
 import importlib.metadata
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, TypeVar
 
 from chattolib import ChattoAuthError, ChattoClient
 
@@ -23,6 +29,8 @@ if TYPE_CHECKING:
     pass
 
 log = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 class BridgeEngine:
@@ -54,6 +62,26 @@ class BridgeEngine:
     def plugins(self) -> dict[str, BridgePlugin]:
         return self._plugins
 
+    # -- chatto session -----------------------------------------------------
+
+    async def call_chatto(self, op: Callable[[ChattoClient], Awaitable[T]]) -> T:
+        """Run `op(client)` against Chatto.
+
+        Usage:
+            rooms = await engine.call_chatto(lambda c: c.list_rooms())
+
+        Bot keys do not expire, so there is nothing to retry on an auth
+        failure: it is logged loudly and re-raised for the caller to handle.
+        """
+        try:
+            return await op(self.chatto)
+        except ChattoAuthError:
+            log.error(
+                "chatto rejected the bot key at %s; check CHATTO_BOT_KEY",
+                self.config.chatto_base_url,
+            )
+            raise
+
     async def start(self) -> None:
         """Initialize Chatto client and start all plugins."""
         # chattolib >= 0.5.0b5 is bot-only: the bot key is used directly as
@@ -63,7 +91,7 @@ class BridgeEngine:
             base_url=self.config.chatto_base_url,
         )
         self._chatto_ready = True
-        log.info("logged into chatto at %s", self.config.chatto_base_url)
+        log.info("connected to chatto at %s", self.config.chatto_base_url)
 
         for plugin_name in self.config.plugins:
             plugin = self._load_plugin(plugin_name)
@@ -141,11 +169,7 @@ class BridgeEngine:
     async def _post_to_chatto(self, room_id: str, body: str) -> None:
         """Post a message to Chatto."""
         try:
-            await self.chatto.post_message(room_id=room_id, body=body)
-        except ChattoAuthError:
-            # Bot keys do not expire, so an auth failure means the key was
-            # revoked or is wrong: nothing to retry, surface it loudly.
-            log.error("chatto rejected the bot key while posting to room %s", room_id)
+            await self.call_chatto(lambda c: c.post_message(room_id=room_id, body=body))
         except Exception:
             log.exception("failed to post to chatto room %s", room_id)
 

@@ -7,6 +7,8 @@ path is provided, the map is persisted to SQLite on every mutation.
 
 A small ``settings`` key-value store lives in the same database for
 runtime-togglable options (e.g. ``forward_bots``).
+Message links track which Discord messages correspond to which Chatto
+messages, enabling edit propagation.
 """
 
 from __future__ import annotations
@@ -24,9 +26,10 @@ class Persistence:
         bridges (room_id TEXT, platform TEXT, channel_id TEXT,
                  PRIMARY KEY (room_id, platform))
         settings (key TEXT PRIMARY KEY, value TEXT)
+        message_links (room_id TEXT, chatto_message_id TEXT, platform TEXT,
+                       channel_id TEXT, remote_message_id TEXT, created_at INTEGER,
+                       PRIMARY KEY (room_id, chatto_message_id, platform))
         UNIQUE INDEX on (platform, channel_id)
-
-    Accepts ``":memory:"`` for testing.
     """
 
     def __init__(self, path: str) -> None:
@@ -90,6 +93,22 @@ class Persistence:
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
         )
 
+        # Message links table for edit propagation
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS message_links "
+            "(room_id TEXT NOT NULL, "
+            "chatto_message_id TEXT NOT NULL, "
+            "platform TEXT NOT NULL, "
+            "channel_id TEXT NOT NULL, "
+            "remote_message_id TEXT NOT NULL, "
+            "created_at INTEGER NOT NULL, "
+            "PRIMARY KEY (room_id, chatto_message_id, platform))"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_remote_msg "
+            "ON message_links (platform, channel_id, remote_message_id)"
+        )
+
     def load_bridges(self) -> dict[tuple[str, str], str | int]:
         rows = self._conn.execute("SELECT room_id, platform, channel_id FROM bridges").fetchall()
         result: dict[tuple[str, str], str | int] = {}
@@ -136,6 +155,59 @@ class Persistence:
         )
         self._conn.commit()
         return cursor.rowcount > 0
+
+    # -- message links for edit propagation ----------------------------------
+
+    def store_message_link(
+        self,
+        room_id: str,
+        chatto_message_id: str,
+        platform: str,
+        channel_id: str | int,
+        remote_message_id: str,
+    ) -> None:
+        """Record the Discord message ID that forwarded a Chatto message."""
+        import time
+        self._conn.execute(
+            "INSERT OR REPLACE INTO message_links "
+            "(room_id, chatto_message_id, platform, channel_id, remote_message_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                room_id,
+                chatto_message_id,
+                platform,
+                str(channel_id),
+                remote_message_id,
+                int(time.time()),
+            ),
+        )
+        self._conn.commit()
+
+    def get_discord_message_id(
+        self,
+        room_id: str,
+        chatto_message_id: str,
+        platform: str,
+    ) -> str | None:
+        """Return the Discord message ID for a Chatto message, or None if not linked."""
+        cursor = self._conn.execute(
+            "SELECT remote_message_id FROM message_links "
+            "WHERE room_id = ? AND chatto_message_id = ? AND platform = ?",
+            (room_id, chatto_message_id, platform),
+        )
+        row = cursor.fetchone()
+        return row[0] if row else None
+
+    def delete_old_messages(self, older_than_seconds: int = 86400 * 7) -> int:
+        """Delete message links older than threshold (default: 7 days). Returns count."""
+        import time
+        cutoff = int(time.time()) - older_than_seconds
+        cursor = self._conn.execute(
+            "DELETE FROM message_links WHERE created_at < ?",
+            (cutoff,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
 
     def close(self) -> None:
         self._conn.close()
@@ -215,6 +287,42 @@ class BridgeMap:
                     self._persist.set_setting(key, value)
                 except Exception:
                     log.exception("failed to persist setting %s=%s", key, value)
+
+    # -- message links ------------------------------------------------------
+
+    def store_message_link(
+        self,
+        room_id: str,
+        chatto_message_id: str,
+        platform: str,
+        channel_id: str | int,
+        discord_message_id: str,
+    ) -> None:
+        """Record the Discord message that forwarded a Chatto message."""
+        if self._persist is not None:
+            try:
+                self._persist.store_message_link(
+                    room_id, chatto_message_id, platform, channel_id, discord_message_id
+                )
+            except Exception:
+                log.exception(
+                    "failed to store message link %s/%s -> %s/%s",
+                    room_id,
+                    chatto_message_id,
+                    platform,
+                    channel_id,
+                )
+
+    def get_discord_message_id(
+        self,
+        room_id: str,
+        chatto_message_id: str,
+        platform: str,
+    ) -> str | None:
+        """Return the Discord message ID for a Chatto message."""
+        if self._persist is not None:
+            return self._persist.get_discord_message_id(room_id, chatto_message_id, platform)
+        return None
 
     # -- lookup -------------------------------------------------------------
 
