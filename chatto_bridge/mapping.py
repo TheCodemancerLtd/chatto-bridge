@@ -88,12 +88,12 @@ class Persistence:
                 "ON bridges (platform, channel_id)"
             )
 
-        # Settings store (separate from bridges; always ensured)
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
-        )
-
-        # Message links table for edit propagation
+        # Message links table for edit propagation.
+        # `origin` records which side authored the message: 'chatto' for
+        # messages the bridge forwarded into Discord (webhook messages, which
+        # the webhook may edit), or a platform name like 'discord' for messages
+        # that came from that platform (real user messages, which the webhook
+        # must never try to edit).
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS message_links "
             "(room_id TEXT NOT NULL, "
@@ -102,8 +102,19 @@ class Persistence:
             "channel_id TEXT NOT NULL, "
             "remote_message_id TEXT NOT NULL, "
             "created_at INTEGER NOT NULL, "
+            "origin TEXT NOT NULL DEFAULT 'chatto', "
             "PRIMARY KEY (room_id, chatto_message_id, platform))"
         )
+        # Migration for databases created before the origin column existed.
+        cols = [
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(message_links)").fetchall()
+        ]
+        if "origin" not in cols:
+            log.info("migrating message_links: adding origin column")
+            self._conn.execute(
+                "ALTER TABLE message_links ADD COLUMN origin TEXT NOT NULL DEFAULT 'chatto'"
+            )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_remote_msg "
             "ON message_links (platform, channel_id, remote_message_id)"
@@ -165,13 +176,16 @@ class Persistence:
         platform: str,
         channel_id: str | int,
         remote_message_id: str,
+        origin: str = "chatto",
     ) -> None:
-        """Record the Discord message ID that forwarded a Chatto message."""
+        """Record the platform message that corresponds to a Chatto message."""
         import time
+
         self._conn.execute(
             "INSERT OR REPLACE INTO message_links "
-            "(room_id, chatto_message_id, platform, channel_id, remote_message_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(room_id, chatto_message_id, platform, channel_id, "
+            "remote_message_id, created_at, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 room_id,
                 chatto_message_id,
@@ -179,6 +193,7 @@ class Persistence:
                 str(channel_id),
                 remote_message_id,
                 int(time.time()),
+                origin,
             ),
         )
         self._conn.commit()
@@ -189,14 +204,39 @@ class Persistence:
         chatto_message_id: str,
         platform: str,
     ) -> str | None:
-        """Return the Discord message ID for a Chatto message, or None if not linked."""
+        """Return the platform message ID for a Chatto message.
+
+        Only rows the bridge itself authored (origin='chatto') are returned —
+        those are the only messages a webhook is allowed to edit.
+        """
         cursor = self._conn.execute(
             "SELECT remote_message_id FROM message_links "
-            "WHERE room_id = ? AND chatto_message_id = ? AND platform = ?",
+            "WHERE room_id = ? AND chatto_message_id = ? AND platform = ? "
+            "AND origin = 'chatto'",
             (room_id, chatto_message_id, platform),
         )
         row = cursor.fetchone()
         return row[0] if row else None
+
+    def get_chatto_message_id(
+        self,
+        platform: str,
+        channel_id: str | int,
+        remote_message_id: str,
+    ) -> tuple[str, str] | None:
+        """Return (room_id, chatto_message_id) for a platform-native message.
+
+        Only rows that originated on that platform are returned, so edits to
+        webhook messages never bounce back into Chatto.
+        """
+        cursor = self._conn.execute(
+            "SELECT room_id, chatto_message_id FROM message_links "
+            "WHERE platform = ? AND channel_id = ? AND remote_message_id = ? "
+            "AND origin = ?",
+            (platform, str(channel_id), remote_message_id, platform),
+        )
+        row = cursor.fetchone()
+        return (row[0], row[1]) if row else None
 
     def delete_old_messages(self, older_than_seconds: int = 86400 * 7) -> int:
         """Delete message links older than threshold (default: 7 days). Returns count."""
@@ -296,13 +336,19 @@ class BridgeMap:
         chatto_message_id: str,
         platform: str,
         channel_id: str | int,
-        discord_message_id: str,
+        remote_message_id: str,
+        origin: str = "chatto",
     ) -> None:
-        """Record the Discord message that forwarded a Chatto message."""
+        """Record the platform message that corresponds to a Chatto message."""
         if self._persist is not None:
             try:
                 self._persist.store_message_link(
-                    room_id, chatto_message_id, platform, channel_id, discord_message_id
+                    room_id,
+                    chatto_message_id,
+                    platform,
+                    channel_id,
+                    remote_message_id,
+                    origin,
                 )
             except Exception:
                 log.exception(
@@ -319,9 +365,20 @@ class BridgeMap:
         chatto_message_id: str,
         platform: str,
     ) -> str | None:
-        """Return the Discord message ID for a Chatto message."""
+        """Return the platform message ID for a Chatto message, if editable."""
         if self._persist is not None:
             return self._persist.get_discord_message_id(room_id, chatto_message_id, platform)
+        return None
+
+    def get_chatto_message_id(
+        self,
+        platform: str,
+        channel_id: str | int,
+        remote_message_id: str,
+    ) -> tuple[str, str] | None:
+        """Return (room_id, chatto_message_id) for a platform-native message."""
+        if self._persist is not None:
+            return self._persist.get_chatto_message_id(platform, channel_id, remote_message_id)
         return None
 
     # -- lookup -------------------------------------------------------------

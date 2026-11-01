@@ -154,6 +154,7 @@ class BridgeEngine:
         channel_id: str | int,
         content: str,
         author: str,
+        remote_message_id: str | None = None,
     ) -> None:
         """Register an inbound message from a platform for processing."""
         room_id = self._bridge_map.room_for_channel(platform, channel_id)
@@ -162,16 +163,50 @@ class BridgeEngine:
             return
 
         body = f"**{author}**: {content}"
-        task = asyncio.create_task(self._post_to_chatto(room_id, body))
+        task = asyncio.create_task(
+            self._post_to_chatto(room_id, body, platform, channel_id, remote_message_id)
+        )
         self._pending_tasks.add(task)
         task.add_done_callback(self._pending_tasks.discard)
 
-    async def _post_to_chatto(self, room_id: str, body: str) -> None:
-        """Post a message to Chatto."""
+    async def _post_to_chatto(
+        self,
+        room_id: str,
+        body: str,
+        platform: str | None = None,
+        channel_id: str | int | None = None,
+        remote_message_id: str | None = None,
+    ) -> None:
+        """Post a message to Chatto.
+
+        When the originating platform message ID is known, the resulting Chatto
+        message is recorded in the link table so later edits on that platform
+        can be pushed back into Chatto.
+        """
         try:
-            await self.call_chatto(lambda c: c.post_message(room_id=room_id, body=body))
+            message = await self.call_chatto(
+                lambda c: c.post_message(room_id=room_id, body=body)
+            )
         except Exception:
             log.exception("failed to post to chatto room %s", room_id)
+            return
+
+        if (
+            message is None
+            or platform is None
+            or channel_id is None
+            or remote_message_id is None
+        ):
+            return
+
+        self._bridge_map.store_message_link(
+            room_id,
+            message.id,
+            platform,
+            channel_id,
+            remote_message_id,
+            origin=platform,
+        )
 
     async def send_outbound(
         self,

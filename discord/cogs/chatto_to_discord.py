@@ -21,8 +21,6 @@ update Discord messages in place rather than posting duplicates.
 from __future__ import annotations
 
 import logging
-import hashlib
-import datetime
 
 from chatto_bridge.discord.bot import ChattoBridgeBot
 
@@ -97,7 +95,7 @@ class ChattoToDiscord(commands.Cog):
         author_display, avatar_url = await self._identity(message.actor_id)
 
         try:
-            send_kwargs = {
+            send_kwargs: dict[str, object] = {
                 "content": body,
                 "username": author_display,
                 "wait": True,
@@ -107,50 +105,54 @@ class ChattoToDiscord(commands.Cog):
 
             sent = await webhook.send(**send_kwargs)
 
-            # Store the Discord message ID for future edits
+            # Record the link so later edits can find this message again.
             self.bot.bridge_map.store_message_link(
                 event.room_id,
                 message.id,
                 "discord",
                 channel_id,
                 str(sent.id),
+                origin="chatto",
             )
 
-            log.info("forwarded chatto message %s to channel %s (Discord %s)", 
-                     event_id, channel_id, sent.id)
+            log.info(
+                "forwarded chatto message %s to channel %s (Discord %s)",
+                event_id,
+                channel_id,
+                sent.id,
+            )
         except discord.HTTPException:
             log.exception("failed to forward chatto message to discord")
 
     async def _forward_message_edited(self, channel_id: int, event: RoomEvent) -> None:
-        """Handle a Chatto message edit by updating the Discord message in place."""
-        # The event_id in the payload is the stable message ID
+        """Mirror a Chatto edit onto the Discord message it was forwarded to."""
+        # The payload's event_id is the stable message ID; the envelope id
+        # changes on every event, so it must not be used here.
         message_id = getattr(event.payload, "event_id", None)
         if not message_id:
             log.warning("message_edited without payload.event_id, skipping")
             return
 
-        # Look up the Discord message
         discord_id = self.bot.bridge_map.get_discord_message_id(
             event.room_id, message_id, "discord"
         )
         if discord_id is None:
+            # Normal for messages that originated on Discord: those are real
+            # user messages, which a webhook cannot edit.
             log.debug(
-                "edit for unknown message %s/%s, skipping",
+                "no editable discord message for chatto edit %s/%s",
                 event.room_id,
                 message_id,
             )
             return
 
-        # Fetch the updated message body
         try:
             message = await self.bot.engine.call_chatto(
                 lambda c: c.get_message(event.room_id, message_id)
             )
         except Exception:
             log.exception(
-                "failed to fetch edited message %s/%s via API",
-                event.room_id,
-                message_id,
+                "failed to fetch edited message %s/%s via API", event.room_id, message_id
             )
             return
 
@@ -167,20 +169,24 @@ class ChattoToDiscord(commands.Cog):
             log.debug("edited message %s has no text body, skipping", message_id)
             return
 
-        # Update the Discord message (keeps original author/avatar)
         try:
             webhook = await self._get_webhook(channel_id)
             if webhook is None:
                 log.warning("no webhook available for channel %s", channel_id)
                 return
-            
-            await webhook.edit_message(discord_id, content=body)
-            log.info("edited chatto message %s in channel %s (Discord %s)", 
-                     message_id, channel_id, discord_id)
-        except discord.NotFound:
-            # Discord message was deleted — clean up the link
+
+            # edit_message() takes no username/avatar_url: the original author
+            # attribution is preserved, which is what we want.
+            await webhook.edit_message(int(discord_id), content=body)
             log.info(
-                "Discord message %s not found (deleted?), clearing link for %s/%s",
+                "edited chatto message %s in channel %s (Discord %s)",
+                message_id,
+                channel_id,
+                discord_id,
+            )
+        except discord.NotFound:
+            log.info(
+                "discord message %s is gone; edit for %s/%s dropped",
                 discord_id,
                 event.room_id,
                 message_id,
