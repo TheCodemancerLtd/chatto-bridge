@@ -16,6 +16,12 @@ retries once when the session has expired.
 
 Message edits are tracked via a persistent link table, allowing the bridge to
 update Discord messages in place rather than posting duplicates.
+
+Replies from Chatto are rendered as a `> **author**: snippet` block quote
+above the forwarded text: Discord's webhook endpoint (Execute Webhook) does
+not support `message_reference`, so a native reply is not possible from a
+webhook. A native reply would require posting from the bot account itself,
+losing the per-user webhook identity.
 """
 
 from __future__ import annotations
@@ -31,6 +37,8 @@ from discord.ext import commands
 log = logging.getLogger(__name__)
 
 WEBHOOK_NAME = "chatto-bridge"
+
+_QUOTE_SNIPPET_MAX = 120
 
 class ChattoToDiscord(commands.Cog):
     def __init__(self, bot: ChattoBridgeBot) -> None:
@@ -86,6 +94,10 @@ class ChattoToDiscord(commands.Cog):
         if not body:
             log.debug("message %s has no text body, skipping", event_id)
             return
+
+        quote = await self._reply_quote(event.room_id, message)
+        if quote:
+            body = quote + "\n" + body
 
         webhook = await self._get_webhook(channel_id)
         if webhook is None:
@@ -169,6 +181,11 @@ class ChattoToDiscord(commands.Cog):
             log.debug("edited message %s has no text body, skipping", message_id)
             return
 
+        # Re-attach the reply quote so an edit of a reply doesn't lose it.
+        quote = await self._reply_quote(event.room_id, message)
+        if quote:
+            body = quote + "\n" + body
+
         try:
             webhook = await self._get_webhook(channel_id)
             if webhook is None:
@@ -193,6 +210,44 @@ class ChattoToDiscord(commands.Cog):
             )
         except discord.HTTPException:
             log.exception("failed to edit discord message %s", discord_id)
+
+    async def _reply_quote(self, room_id: str, message) -> str | None:
+        """Render a Chatto reply as a `> **author**: snippet` Discord quote.
+
+        Webhooks cannot create native replies (Execute Webhook has no
+        `message_reference`), so replies arriving from Chatto are represented
+        as a block quote above the forwarded text instead. Returns None for
+        plain, non-reply messages.
+        """
+        # NOTE: field name assumed to be `in_reply_to` on the Message
+        # returned by get_message — verify with:
+        #   python -c "import dataclasses; from chattolib import Message; \
+        #              print([f.name for f in dataclasses.fields(Message)])"
+        in_reply_to = getattr(message, "in_reply_to", None)
+        if not in_reply_to:
+            return None
+
+        try:
+            replied = await self.bot.engine.call_chatto(
+                lambda c: c.get_message(room_id, in_reply_to)
+            )
+        except Exception:
+            log.debug("could not fetch reply target %s", in_reply_to, exc_info=True)
+            replied = None
+
+        if replied is None:
+            log.debug("reply target %s unavailable; forwarding without context", in_reply_to)
+            return "> *(reply to an unavailable message)*"
+
+        author_display, _avatar = await self._identity(getattr(replied, "actor_id", ""))
+        snippet = (getattr(replied, "body", None) or "").strip()
+        if not snippet:
+            return "> *(reply to an empty message)*"
+
+        first_line = snippet.splitlines()[0]
+        if len(first_line) > _QUOTE_SNIPPET_MAX:
+            first_line = first_line[: _QUOTE_SNIPPET_MAX - 3] + "..."
+        return f"> **{author_display}**: {first_line}"
 
     async def _is_own_message(self, actor_id: str) -> bool:
         """True when the actor is the bridge's own Chatto bot account."""

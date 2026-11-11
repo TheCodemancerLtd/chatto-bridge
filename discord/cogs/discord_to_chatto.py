@@ -7,11 +7,18 @@ bypass the engine for outbound operations.
 Edits are mirrored using the persistent message link table: a Discord message
 the bridge forwarded into Chatto can be edited afterwards, and the change is
 pushed back through `ChattoClient.update_message()`.
+
+Discord replies become real Chatto replies: when the replied-to message has a
+known Chatto counterpart in the link table, its ID is passed as `in_reply_to`,
+and the `<@id>` ping the Discord client pins into reply content is stripped.
+When the reply target is unknown (old message, never bridged), the raw mention
+survives in the text — it's the only remaining context.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 
 from chatto_bridge.discord.bot import ChattoBridgeBot
 
@@ -21,6 +28,11 @@ from discord.ext import commands
 log = logging.getLogger(__name__)
 
 SETTING_KEY = "forward_bots"
+
+# The mention the Discord client pins at the front of a reply's content,
+# e.g. "<@494419246999142401> some text" (optionally with a `!` discriminator).
+_REPLY_PING_RE = re.compile(r"^<@!?(\d+)>\s*")
+
 
 class DiscordToChatto(commands.Cog):
     def __init__(self, bot: ChattoBridgeBot) -> None:
@@ -45,6 +57,70 @@ class DiscordToChatto(commands.Cog):
         known = getattr(cog, "_webhooks", {})
         return any(w.id == message.webhook_id for w in known.values())
 
+    def _resolve_reply_target(self, message: discord.Message) -> str | None:
+        """Map a Discord reply reference to the linked Chatto message ID.
+
+        Works for both targets: a webhook message the bridge posted
+        (origin='chatto') and a real user message the bridge carried into
+        Chatto (origin='discord'). Returns None when there is no reply, the
+        target isn't linked, or the target lives in a different room (e.g.
+        after the channel was re-linked).
+        """
+        ref = message.reference
+        if ref is None or ref.message_id is None:
+            return None
+
+        room_id = self.bot.bridge_map.room_for_channel("discord", message.channel.id)
+        if room_id is None:
+            return None
+
+        link = self.bot.bridge_map.get_any_chatto_message_id(
+            "discord", message.channel.id, str(ref.message_id)
+        )
+        if link is None:
+            # Reply target predates the link table or was never bridged;
+            # fall back to plain text and keep the mention as context.
+            log.debug(
+                "reply target %s has no chatto link; posting without reply",
+                ref.message_id,
+            )
+            return None
+        if link[0] != room_id:
+            log.debug(
+                "reply target %s lives in room %s, not %s; cross-room reply dropped",
+                ref.message_id,
+                link[0],
+                room_id,
+            )
+            return None
+        return link[1]
+
+    def _strip_reply_ping(self, message: discord.Message) -> str:
+        """Remove the leading `<@id>` ping from reply content.
+
+        Only called when the reply resolved to a real Chatto reply. When the
+        referenced message isn't in the cache (old webhook messages often
+        aren't), any leading mention is stripped anyway — the reply UI pins
+        exactly one mention of the replied-to author, and leaving it in
+        would render as literal `<@digits>` on the Chatto side.
+        """
+        content = (message.content or "").lstrip()
+        m = _REPLY_PING_RE.match(content)
+        if not m:
+            return message.content or ""
+
+        resolved = getattr(message.reference, "resolved_message", None) or getattr(
+            message.reference, "cached_message", None
+        )
+        ref_author_id = None
+        if resolved is not None and resolved.author is not None:
+            ref_author_id = str(resolved.author.id)
+        if ref_author_id is not None and m.group(1) != ref_author_id:
+            # Leading mention points at someone else — typed by the user,
+            # not pinned by the reply UI. Keep it.
+            return message.content or ""
+        return content[m.end():]
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         # The bridge's own output is always suppressed (loop protection);
@@ -59,12 +135,18 @@ class DiscordToChatto(commands.Cog):
         if message.guild is None or message.guild.id != self.bot.guild_id:
             return
 
+        in_reply_to = self._resolve_reply_target(message)
+        content = message.content or ""
+        if in_reply_to is not None:
+            content = self._strip_reply_ping(message)
+
         self.bot.engine.register_inbound(
             "discord",
             message.channel.id,
-            message.content or "",
+            content,
             message.author.display_name,
             remote_message_id=str(message.id),
+            in_reply_to=in_reply_to,
         )
 
     @commands.Cog.listener()

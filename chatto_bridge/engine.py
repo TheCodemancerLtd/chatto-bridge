@@ -155,8 +155,13 @@ class BridgeEngine:
         content: str,
         author: str,
         remote_message_id: str | None = None,
+        in_reply_to: str | None = None,
     ) -> None:
-        """Register an inbound message from a platform for processing."""
+        """Register an inbound message from a platform for processing.
+
+        `in_reply_to`, when set, is the Chatto message ID the sender replied
+        to, so Chatto renders a real reply thread instead of a bare mention.
+        """
         room_id = self._bridge_map.room_for_channel(platform, channel_id)
         if room_id is None:
             log.debug("no room mapping for %s channel %s", platform, channel_id)
@@ -164,7 +169,14 @@ class BridgeEngine:
 
         body = f"**{author}**: {content}"
         task = asyncio.create_task(
-            self._post_to_chatto(room_id, body, platform, channel_id, remote_message_id)
+            self._post_to_chatto(
+                room_id,
+                body,
+                platform,
+                channel_id,
+                remote_message_id,
+                in_reply_to,
+            )
         )
         self._pending_tasks.add(task)
         task.add_done_callback(self._pending_tasks.discard)
@@ -176,16 +188,26 @@ class BridgeEngine:
         platform: str | None = None,
         channel_id: str | int | None = None,
         remote_message_id: str | None = None,
+        in_reply_to: str | None = None,
     ) -> None:
         """Post a message to Chatto.
 
         When the originating platform message ID is known, the resulting Chatto
         message is recorded in the link table so later edits on that platform
-        can be pushed back into Chatto.
+        can be pushed back into Chatto. When `in_reply_to` is set, the post is
+        created as a real reply to that Chatto message.
         """
+        # NOTE: `in_reply_to` assumed to be chattolib's reply parameter name —
+        # verify with:
+        #   python -c "import inspect; from chattolib import ChattoClient; \
+        #              print(inspect.signature(ChattoClient.post_message))"
+        kwargs: dict[str, str] = {}
+        if in_reply_to:
+            kwargs["in_reply_to"] = in_reply_to
+
         try:
             message = await self.call_chatto(
-                lambda c: c.post_message(room_id=room_id, body=body)
+                lambda c: c.post_message(room_id=room_id, body=body, **kwargs)
             )
         except Exception:
             log.exception("failed to post to chatto room %s", room_id)

@@ -8,7 +8,7 @@ path is provided, the map is persisted to SQLite on every mutation.
 A small ``settings`` key-value store lives in the same database for
 runtime-togglable options (e.g. ``forward_bots``).
 Message links track which Discord messages correspond to which Chatto
-messages, enabling edit propagation.
+messages, enabling edit propagation and reply resolution.
 """
 
 from __future__ import annotations
@@ -238,6 +238,47 @@ class Persistence:
         row = cursor.fetchone()
         return (row[0], row[1]) if row else None
 
+    def get_any_chatto_message_id(
+        self,
+        platform: str,
+        channel_id: str | int,
+        remote_message_id: str,
+    ) -> tuple[str, str] | None:
+        """Return (room_id, chatto_message_id) for a platform message, any origin.
+
+        Unlike get_chatto_message_id this ignores `origin`, so a Discord
+        reply can attach to both kinds of messages: webhook messages the
+        bridge itself posted (origin='chatto') and real user messages the
+        bridge carried into Chatto (origin='discord').
+        """
+        cursor = self._conn.execute(
+            "SELECT room_id, chatto_message_id FROM message_links "
+            "WHERE platform = ? AND channel_id = ? AND remote_message_id = ?",
+            (platform, str(channel_id), remote_message_id),
+        )
+        row = cursor.fetchone()
+        return (row[0], row[1]) if row else None
+
+    def get_any_discord_message_id(
+        self,
+        room_id: str,
+        chatto_message_id: str,
+        platform: str,
+    ) -> str | None:
+        """Return the platform message ID for a Chatto message, any origin.
+
+        Unlike get_discord_message_id this also returns links with
+        origin=<platform>, i.e. real user messages the bridge carried into
+        Chatto. Needed for reply propagation coming from Chatto.
+        """
+        cursor = self._conn.execute(
+            "SELECT remote_message_id FROM message_links "
+            "WHERE room_id = ? AND chatto_message_id = ? AND platform = ?",
+            (room_id, chatto_message_id, platform),
+        )
+        row = cursor.fetchone()
+        return row[0] if row else None
+
     def delete_old_messages(self, older_than_seconds: int = 86400 * 7) -> int:
         """Delete message links older than threshold (default: 7 days). Returns count."""
         import time
@@ -379,6 +420,37 @@ class BridgeMap:
         """Return (room_id, chatto_message_id) for a platform-native message."""
         if self._persist is not None:
             return self._persist.get_chatto_message_id(platform, channel_id, remote_message_id)
+        return None
+
+    def get_any_chatto_message_id(
+        self,
+        platform: str,
+        channel_id: str | int,
+        remote_message_id: str,
+    ) -> tuple[str, str] | None:
+        """Return (room_id, chatto_message_id) for a platform message, any origin.
+
+        Used for reply resolution: a Discord reply may target either a
+        webhook message (origin='chatto') or a real user message
+        (origin='discord'); both have a Chatto counterpart to reply to.
+        """
+        if self._persist is not None:
+            return self._persist.get_any_chatto_message_id(
+                platform, channel_id, remote_message_id
+            )
+        return None
+
+    def get_any_discord_message_id(
+        self,
+        room_id: str,
+        chatto_message_id: str,
+        platform: str,
+    ) -> str | None:
+        """Return the platform message ID for a Chatto message, any origin."""
+        if self._persist is not None:
+            return self._persist.get_any_discord_message_id(
+                room_id, chatto_message_id, platform
+            )
         return None
 
     # -- lookup -------------------------------------------------------------
