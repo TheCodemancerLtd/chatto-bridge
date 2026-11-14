@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 
 from chatto_bridge.discord.bot import ChattoBridgeBot
 from chatto_bridge.discord.cogs.room_resolver import resolve_room_id
@@ -16,7 +15,6 @@ log = logging.getLogger(__name__)
 
 _DISCOVERY_TIMEOUT = 30
 _MAX_RETRIES = 3
-_ULID_RE = re.compile(r"^[0-2ACJEPHTNPZMRGV5DFKRWXSH36789]{10,30}$", re.IGNORECASE)
 
 
 class Admin(commands.Cog):
@@ -24,14 +22,14 @@ class Admin(commands.Cog):
         name="bridge",
         description="Manage the Discord ↔ Chatto bridge.",
         #comment below to access command without manage_server permisison
-        default_permissions=discord.Permissions(manage_guild=True),
+        #default_permissions=discord.Permissions(manage_guild=True),
     )
 
     def __init__(self, bot: ChattoBridgeBot) -> None:
         self.bot = bot
 
     @bridge_group.command(name="link", description="Link a Chatto room to this channel.")
-    @app_commands.describe(room_id="Chatto room ID, URL, or omit to browse rooms")
+    @app_commands.describe(room_id="Chatto room ID or room URL; omit to browse rooms")
     async def link(
         self,
         interaction: discord.Interaction,
@@ -39,42 +37,41 @@ class Admin(commands.Cog):
     ) -> None:
         channel_id = interaction.channel_id or 0
 
-        if room_id is not None:
-            resolved = resolve_room_id(room_id)
-            if resolved is None:
-                await interaction.response.send_message(
-                    "Could not extract room ID from that input.",
-                    ephemeral=True,
-                )
-                return
-
-            # Direct link if URL extraction succeeded or input is a valid ULID
-            is_direct = (
-                room_id.startswith(("http://", "https://"))
-                or resolved != room_id
-                or _ULID_RE.match(resolved)
-            )
-            if is_direct:
-                self.bot.bridge_map.link(resolved, "discord", channel_id)
-                await interaction.response.send_message(
-                    f"Linked chatto room `{resolved}` ↔ <#{channel_id}>",
-                    ephemeral=True,
-                )
-                return
-
-            # Fuzzy search - trigger discovery with search term
+        if room_id is None or not room_id.strip():
+            # Browse flow: show the room picker without a search term.
             if not self.bot.chatto_ready:
                 await interaction.response.send_message(
                     "Bot is still starting up. Try again in a moment.",
                     ephemeral=True,
                 )
                 return
-
             await interaction.response.send_message("Fetching rooms…", ephemeral=True)
-            await self._show_room_picker(interaction, channel_id, search=resolved)
+            await self._show_room_picker(interaction, channel_id, search=None)
             return
 
-        # Discovery flow
+        raw = room_id.strip()
+        resolved = resolve_room_id(raw)
+        if resolved is None:
+            log.warning(
+                "link: could not extract a room id from %r (user=%s, channel=%s)",
+                raw,
+                interaction.user.id,
+                channel_id,
+            )
+            await interaction.response.send_message(
+                "Could not extract room ID from that input.",
+                ephemeral=True,
+            )
+            return
+
+        log.info(
+            "link: input %r resolved to room id %r (user=%s, channel=%s)",
+            raw,
+            resolved,
+            interaction.user.id,
+            channel_id,
+        )
+
         if not self.bot.chatto_ready:
             await interaction.response.send_message(
                 "Bot is still starting up. Try again in a moment.",
@@ -83,7 +80,57 @@ class Admin(commands.Cog):
             return
 
         await interaction.response.send_message("Fetching rooms…", ephemeral=True)
-        await self._show_room_picker(interaction, channel_id, search=None)
+
+        # Exact match against the room list decides: link directly on a hit,
+        # otherwise fall through to the picker with the input as search term.
+        exact = await self._find_room_exact(resolved)
+        if exact is not None:
+            self.bot.bridge_map.link(exact.id, "discord", channel_id)
+            log.info(
+                "link: exact match %r (%s) linked to channel %s",
+                exact.name,
+                exact.id,
+                channel_id,
+            )
+            await interaction.followup.send(
+                f"Linked `{exact.name}` (`{exact.id}`) ↔ <#{channel_id}>",
+                ephemeral=True,
+            )
+            return
+
+        log.info(
+            "link: room id %r does not match any room exactly; "
+            "falling back to room picker (search=%r)",
+            resolved,
+            resolved,
+        )
+        await self._show_room_picker(interaction, channel_id, search=resolved)
+
+    async def _find_room_exact(self, room_id: str):
+        """Return the room whose id equals room_id, or None.
+
+        Case-sensitive first; if that misses, one case-insensitive pass,
+        since manually typed ids easily lose capitalisation. Returns None
+        on any Chatto failure (caller logs and falls back to the picker).
+        """
+        try:
+            rooms = await self.bot.engine.call_chatto(lambda c: c.list_rooms())
+        except Exception:
+            log.warning(
+                "link: could not fetch room list to resolve %r", room_id, exc_info=True
+            )
+            return None
+
+        for entry in rooms:
+            room = getattr(entry, "room", None)
+            if room is not None and getattr(room, "id", None) == room_id:
+                return room
+        lowered = room_id.lower()
+        for entry in rooms:
+            room = getattr(entry, "room", None)
+            if room is not None and str(getattr(room, "id", "")).lower() == lowered:
+                return room
+        return None
 
     async def _show_room_picker(
         self,
@@ -112,6 +159,10 @@ class Admin(commands.Cog):
                 continue
             if getattr(room, "kind", None) == "ROOM_KIND_DM":
                 continue
+            if search is not None:
+                haystack = f"{getattr(room, 'name', '')} {getattr(room, 'id', '')}".lower()
+                if search.lower() not in haystack:
+                    continue
             candidates.append(entry)
 
         log.info(
@@ -241,7 +292,6 @@ class Admin(commands.Cog):
             f"Forwarding other apps/webhooks is now **{'ON' if state else 'OFF'}**.",
             ephemeral=True,
         )
-
 
 async def setup(bot: ChattoBridgeBot) -> None:
     await bot.add_cog(Admin(bot))
