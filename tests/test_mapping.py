@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 
 from chatto_bridge.mapping import BridgeMap, Persistence
@@ -218,3 +219,41 @@ def test_migration_adds_platform_column():
         assert m.room_for_channel("discord", 12345) == "old-room"
         assert ("discord", 12345) in m.channels_for_room("old-room")
         m.close()
+
+
+def test_settings_persist_and_reload() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "bridge.db")
+
+        bm = BridgeMap(None, path=path)
+        assert bm.get_setting("forward_bots", "off") == "off"
+        bm.set_setting("forward_bots", "on")
+        assert bm.get_setting("forward_bots") == "on"
+        bm.close()
+
+        reloaded = BridgeMap(None, path=path)
+        assert reloaded.get_setting("forward_bots") == "on"
+        reloaded.close()
+
+
+def test_message_links_round_trip_and_origin_filtering() -> None:
+    p = Persistence(":memory:")
+
+    # A message the bridge forwarded from Chatto into Discord (webhook post).
+    p.store_message_link("room-a", "chatto-1", "discord", 999, "disc-1", origin="chatto")
+    # A real Discord user message the bridge carried into Chatto.
+    p.store_message_link("room-a", "chatto-2", "discord", 999, "disc-2", origin="discord")
+
+    # Only bridge-authored rows are editable by the webhook.
+    assert p.get_discord_message_id("room-a", "chatto-1", "discord") == "disc-1"
+    assert p.get_discord_message_id("room-a", "chatto-2", "discord") is None
+    assert p.get_any_discord_message_id("room-a", "chatto-2", "discord") == "disc-2"
+
+    # Only platform-originated rows may push edits back into Chatto.
+    assert p.get_chatto_message_id("discord", 999, "disc-2") == ("room-a", "chatto-2")
+    assert p.get_chatto_message_id("discord", 999, "disc-1") is None
+    assert p.get_any_chatto_message_id("discord", 999, "disc-1") == ("room-a", "chatto-1")
+
+    assert p.delete_old_messages(older_than_seconds=0) == 0
+    assert p.delete_old_messages(older_than_seconds=-1) == 2
+    p.close()

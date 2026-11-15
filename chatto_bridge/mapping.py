@@ -88,6 +88,11 @@ class Persistence:
                 "ON bridges (platform, channel_id)"
             )
 
+        # Runtime-togglable options (e.g. the /bridge forward_bots switch).
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+
         # Message links table for edit propagation.
         # `origin` records which side authored the message: 'chatto' for
         # messages the bridge forwarded into Discord (webhook messages, which
