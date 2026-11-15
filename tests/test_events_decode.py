@@ -59,3 +59,30 @@ def test_decode_room_invitation_event() -> None:
     ev = decode_event("live.evt.room.01ROOM.room_invitation_created", envelope.SerializeToString())
     assert ev is not None
     assert ev.event_type == "room_invitation_created"
+
+
+def test_pb_helper_does_not_shadow_chattolib_when_called_first() -> None:
+    """Calling the helper before chattolib is imported must not hijack `chatto`.
+
+    chattolib vendors its own `chatto` package (api/admin/realtime bindings).
+    If our `_pb` dir lands on sys.path first, a bare `import chatto` resolves to
+    our partial tree and chattolib then fails with "No module named chatto.api".
+    """
+    import subprocess
+    import sys
+
+    code = (
+        "from chatto_bridge.events import _ensure_pb_importable; "
+        "_ensure_pb_importable(); "
+        "import chattolib; "
+        "import chatto.core.evt.v1.event_pb2; "
+        "print('ok')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).parent,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

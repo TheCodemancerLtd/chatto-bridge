@@ -61,13 +61,23 @@ def _ensure_pb_importable() -> None:
     _pb_dir = Path(__file__).parent / "_pb"
     if not _pb_dir.is_dir():
         raise ModuleNotFoundError("chatto.core.evt.v1 bindings")
-    if str(_pb_dir) not in sys.path:
-        sys.path.insert(0, str(_pb_dir))
+
+    # Let chattolib register its `chatto` package first. If our `_pb` dir
+    # went onto sys.path before that, a bare `import chatto` would resolve to
+    # our partial tree and chattolib would later fail on `chatto.api`.
+    try:
+        import chattolib  # noqa: F401
+    except ImportError:
+        pass
+
     chatto_pkg = sys.modules.get("chatto")
     if chatto_pkg is not None and getattr(chatto_pkg, "__path__", None) is not None:
         extra = str(_pb_dir / "chatto")
         if extra not in list(chatto_pkg.__path__):
             chatto_pkg.__path__.append(extra)
+    elif str(_pb_dir) not in sys.path:
+        # No chattolib around (or it ships no `chatto` package): plain path insert.
+        sys.path.insert(0, str(_pb_dir))
 
 
 def decode_event(subject: str, data: bytes) -> RoomEvent | None:
