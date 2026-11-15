@@ -204,9 +204,32 @@ event tokens (`message_posted`, `message_edited`, `reaction_added`, …).
   posted with `attachment_asset_ids`. Skipped or failed uploads are noted
   in the message body instead of silently disappearing.
 
-Replies, edits, attachments, avatars, the `/bridge forward_bots` toggle and
-the Docker build were contributed by
-[Alfredolin's fork](https://forgejo.hel.alfredolin.eu/Alfredolin/chatto-bridge).
+## Attribution
+
+The following features and fixes were developed by
+[Alfredolin](https://forgejo.hel.alfredolin.eu/Alfredolin) in their
+[fork of chatto-bridge](https://forgejo.hel.alfredolin.eu/Alfredolin/chatto-bridge)
+and merged here on 2026-11-15, with Alfredolin preserved as the author of
+each commit. Thank you!
+
+| Date | Contribution |
+|---|---|
+| 2026-10-15 | Multi-stage `Dockerfile` with a non-root runtime and a compose service definition |
+| 2026-10-15 | Idempotent proto generation: wipe-and-rebuild bindings, `buf/validate` dependency fetching, well-known-types include path |
+| 2026-10-15 | Plugin loading on Python 3.12 via `entry_points().select(group=...)` |
+| 2026-10-15 | Chatto → Discord path rebuilt for encrypted message bodies: `get_message` hydration, display-name resolution, echo suppression of the bridge's own posts |
+| 2026-10-31 | Error logging around Chatto RPCs in the engine |
+| 2026-11-01 | Chatto → Discord edit propagation and author avatars on webhook messages |
+| 2026-11-01 | Discord → Chatto edit propagation via the persistent message-link table |
+| 2026-11-11 | Replies in both directions: real Chatto replies (`in_reply_to`) with reply-ping stripping, and quoted replies in Discord |
+| 2026-11-14 | `/bridge link <room id>` verified against the room list with a case-insensitive fallback |
+| 2026-11-15 | Discord → Chatto file attachments: size-capped download, staged upload via `upload_attachment`, `attachment_asset_ids` on the post |
+| 2026-11-15 | `/bridge forward_bots` toggle and the slash-command error handler |
+| 2026-11-15 | README rewrite: features, Docker deployment, how bridging works |
+
+Adaptations made during the merge (bot-key authentication instead of
+username/password re-login, pinned `CHATTO_REF`, the `settings` table fix)
+are ours and should not be blamed on the fork.
 
 ## Layout
 
