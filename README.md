@@ -5,7 +5,7 @@
 [chattolib](https://pypi.org/project/chattolib/).
 
 > **This is a fork** of [TheCodemancerLtd/chatto-bridge](https://github.com/TheCodemancerLtd/chatto-bridge),
-> adapted to work against recent Chatto versions (tested with
+> adapted to work against recent Chatto versions (currently tested with
 > `v0.5.0`). See [Fork changes](#fork-changes) for details.
 
 ## Features
@@ -47,14 +47,13 @@ message through the ConnectRPC API as the bot account
 
 ## Install (Docker, recommended)
 
-Build the image, pinning `CHATTO_REF` to your running Chatto version:
-
 ```bash
-docker build -t chatto-bridge --build-arg CHATTO_REF=v0.5.0-beta.15 .
+docker build -t chatto-bridge .
 ```
 
-`CHATTO_REF` selects the Chatto git ref the protobuf bindings are generated
-from — keep it in sync with your Chatto server so event schemas match.
+No Chatto version pinning is required — the bridge tracks the current
+Chatto release and the protobuf bindings are generated accordingly at
+build time.
 
 Minimal `docker-compose.yml` snippet (place the bridge in the same compose
 project as Chatto so service-name DNS resolves):
@@ -62,10 +61,7 @@ project as Chatto so service-name DNS resolves):
 ```yaml
 services:
   chatto-bridge:
-    build:
-      context: ./chatto-bridge
-      args:
-        CHATTO_REF: v0.5.0-beta.15
+    build: ./chatto-bridge
     depends_on:
       - chatto
     restart: unless-stopped
@@ -94,9 +90,9 @@ bash scripts/generate_pb.sh
 ```
 
 `scripts/generate_pb.sh` fetches the full proto tree from
-[`chattocorp/chatto`](https://github.com/chattocorp/chatto) at `CHATTO_REF`
-(default `main`), pulls the `buf/validate` dependency on demand, and runs
-`protoc` with the well-known-types include path.
+[`chattocorp/chatto`](https://github.com/chattocorp/chatto), pulls the
+`buf/validate` dependency on demand, and runs `protoc` with the
+well-known-types include path.
 
 ## Configure
 
@@ -186,13 +182,16 @@ event tokens (`message_posted`, `message_edited`, `reaction_added`, …).
 ## Fork changes
 
 Relative to upstream, this fork fixes compatibility with recent Chatto
-versions (tested against `v0.5.0-beta.15`) and Python 3.12, and adds the
+versions (currently tested against `v0.5.0`) and Python 3.12, and adds the
 features listed under [Features](#features):
 
 - **Proto namespace**: Chatto restructured protos from `chatto.core.v1` to
-  `chatto.core.evt.v1`. `scripts/generate_pb.sh` now fetches the full
+  `chatto.core.evt.v1`. `scripts/generate_pb.sh` fetches the full
   recursive proto tree (surviving directory reshuffles) and pulls the
   `buf/validate` + well-known-type dependencies.
+- **No version pinning**: unlike upstream, no `CHATTO_REF` build argument
+  is needed — protobuf bindings are generated from the current Chatto
+  release, so the bridge follows Chatto without manual version bumps.
 - **Python 3.12**: `importlib.metadata.entry_points()` no longer returns a
   dict; the plugin loader uses `.select(group=...)`.
 - **Import shadowing**: the `discord/` source tree is remapped to
@@ -223,8 +222,8 @@ features listed under [Features](#features):
   in the message body instead of silently disappearing.
 - **Chatto avatars in Discord**: forwarded messages include the author's
   avatar URL (resolved via `batch_get_users`) as the webhook avatar.
-- **Docker**: adds a multi-stage `Dockerfile` (non-root runtime, pinned
-  `CHATTO_REF` build arg) and a compose service definition.
+- **Docker**: adds a multi-stage `Dockerfile` (non-root runtime) and a
+  compose service definition.
 
 ## Layout
 
