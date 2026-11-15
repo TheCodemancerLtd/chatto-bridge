@@ -16,6 +16,7 @@ import asyncio
 import importlib
 import importlib.metadata
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, TypeVar
 
@@ -156,15 +157,27 @@ class BridgeEngine:
         author: str,
         remote_message_id: str | None = None,
         in_reply_to: str | None = None,
+        attachments: list[tuple[str, str, str]] | None = None,
     ) -> None:
         """Register an inbound message from a platform for processing.
 
         `in_reply_to`, when set, is the Chatto message ID the sender replied
         to, so Chatto renders a real reply thread instead of a bare mention.
+
+        `attachments`, when set, is a list of (file_path, filename,
+        content_type) tuples pointing at staged temp files. The engine
+        uploads each one as a Chatto asset before posting and DELETES the
+        temp files afterwards — callers must not touch them once handed
+        over. Entries with an empty file_path are treated as plain-text
+        notes and appended to the body.
         """
         room_id = self._bridge_map.room_for_channel(platform, channel_id)
         if room_id is None:
             log.debug("no room mapping for %s channel %s", platform, channel_id)
+            # Clean up any staged files — nothing will consume them.
+            for path, _filename, _ctype in attachments or []:
+                if path:
+                    self._discard_temp_file(path)
             return
 
         body = f"**{author}**: {content}"
@@ -176,10 +189,76 @@ class BridgeEngine:
                 channel_id,
                 remote_message_id,
                 in_reply_to,
+                attachments,
             )
         )
         self._pending_tasks.add(task)
         task.add_done_callback(self._pending_tasks.discard)
+
+    def _discard_temp_file(self, path: str) -> None:
+        try:
+            os.unlink(path)
+        except OSError:
+            log.debug("could not remove temp file %s", path, exc_info=True)
+
+    async def _upload_attachments(
+        self, room_id: str, attachments: list[tuple[str, str, str]]
+    ) -> tuple[list[str], list[str]]:
+        """Upload staged files as Chatto assets.
+
+        Returns (asset_ids, skipped_notes). Notes describe files that could
+        not be uploaded, for appending to the body so Chatto readers see
+        what didn't come across. Every temp file is deleted, uploaded or
+        not.
+        """
+        asset_ids: list[str] = []
+        notes: list[str] = []
+
+        for file_path, filename, content_type in attachments:
+            # Pure-note entries carry no file: the cog uses them to surface
+            # skipped attachments (too large, download failed) in the body.
+            if not file_path:
+                notes.append(filename)
+                continue
+
+            # NOTE: upload_attachment returns an Asset; the ID field is
+            # assumed to be `.id` — verify with:
+            #   python -c "from chattolib import Asset; \
+            #              print([a for a in dir(Asset) if not a.startswith('_')])"
+            try:
+                asset = await self.call_chatto(
+                    lambda c: c.upload_attachment(
+                        room_id,
+                        file_path,
+                        content_type=content_type or "",
+                        filename=filename,
+                    )
+                )
+                asset_id = getattr(asset, "id", None)
+                if not asset_id:
+                    log.warning(
+                        "asset upload for %s returned no id (got %r); "
+                        "passing it as a body note instead",
+                        filename,
+                        asset,
+                    )
+                    notes.append(f"[attachment: {filename} — upload gave no asset id]")
+                    continue
+                asset_ids.append(str(asset_id))
+                log.info(
+                    "uploaded attachment %s (%d bytes) as asset %s in room %s",
+                    filename,
+                    os.path.getsize(file_path),
+                    asset_id,
+                    room_id,
+                )
+            except Exception:
+                log.exception("failed to upload attachment %s", filename)
+                notes.append(f"[attachment: {filename} — upload failed]")
+            finally:
+                self._discard_temp_file(file_path)
+
+        return asset_ids, notes
 
     async def _post_to_chatto(
         self,
@@ -189,21 +268,29 @@ class BridgeEngine:
         channel_id: str | int | None = None,
         remote_message_id: str | None = None,
         in_reply_to: str | None = None,
+        attachments: list[tuple[str, str, str]] | None = None,
     ) -> None:
         """Post a message to Chatto.
 
         When the originating platform message ID is known, the resulting Chatto
         message is recorded in the link table so later edits on that platform
         can be pushed back into Chatto. When `in_reply_to` is set, the post is
-        created as a real reply to that Chatto message.
+        created as a real reply to that Chatto message. Staged attachment
+        files are uploaded first and passed as `attachment_asset_ids`.
         """
-        # NOTE: `in_reply_to` assumed to be chattolib's reply parameter name —
-        # verify with:
-        #   python -c "import inspect; from chattolib import ChattoClient; \
-        #              print(inspect.signature(ChattoClient.post_message))"
-        kwargs: dict[str, str] = {}
+        asset_ids: list[str] = []
+        notes: list[str] = []
+
+        if attachments:
+            asset_ids, notes = await self._upload_attachments(room_id, attachments)
+            if notes:
+                body = body + "\n" + "\n".join(notes)
+
+        kwargs: dict[str, object] = {}
         if in_reply_to:
             kwargs["in_reply_to"] = in_reply_to
+        if asset_ids:
+            kwargs["attachment_asset_ids"] = asset_ids
 
         try:
             message = await self.call_chatto(
