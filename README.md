@@ -209,9 +209,8 @@ event tokens (`message_posted`, `message_edited`, `reaction_added`, …).
 The following features and fixes were developed by
 [Alfredolin](https://forgejo.hel.alfredolin.eu/Alfredolin) in their
 [fork of chatto-bridge](https://forgejo.hel.alfredolin.eu/Alfredolin/chatto-bridge)
-and merged here on 2026-11-15. Commits in this repository are recorded
-under the project's `the-codemancer` identity, so this table is the record
-of credit. Thank you!
+and merged here on 2026-11-15, with Alfredolin preserved as the author of
+each imported commit. Thank you!
 
 | Date | Contribution |
 |---|---|
