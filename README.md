@@ -8,6 +8,30 @@
 > adapted to work against recent Chatto versions (tested with
 > `v0.5.0-beta.15`). See [Fork changes](#fork-changes) for details.
 
+## Features
+
+- **Bidirectional message forwarding** between linked Chatto rooms and
+  Discord channels, with per-user attribution (Chatto users appear in
+  Discord via channel webhooks carrying their display name and avatar;
+  Discord users appear in Chatto as `**name**: text`).
+- **Replies work across both platforms.** A reply in Discord becomes a
+  real Chatto reply (`in_reply_to`), and a reply in Chatto is rendered in
+  Discord as a `> **author**: snippet` quote above the forwarded text
+  (webhooks cannot create native Discord replies). Replying to a message
+  that was never bridged degrades gracefully instead of breaking.
+- **Edits sync both ways.** Edits on either side are mirrored onto the
+  bridged counterpart message via a persistent message-link table — no
+  duplicate posts.
+- **Discord → Chatto attachments.** Images and files sent in Discord are
+  downloaded and re-uploaded as real, encrypted Chatto assets
+  (`attachment_asset_ids`), so they survive in Chatto history. Attachments
+  above a size cap (~20 MiB) are skipped and noted in the message body.
+- **Chatto avatars shown in Discord.** Forwarded Chatto messages carry
+  the author's avatar (resolved via `batch_get_users`) alongside their
+  display name.
+- **Interactive room linking** via `/bridge link` slash commands (see
+  below).
+
 The bridge is intended to run co-located with the Chatto server so it can
 speak directly to Chatto's NATS event bus for the Chatto → Discord direction.
 The Discord → Chatto direction goes through Chatto's public ConnectRPC API
@@ -54,7 +78,8 @@ volumes:
 ```
 
 The `bridge-data` volume persists `chatto-bridge.db` (the room ↔ channel
-mappings created with `/bridge link`) across rebuilds.
+mappings created with `/bridge link`, the `/bridge forward_bots` setting,
+and the message-link table powering edit/reply propagation) across rebuilds.
 
 ## Install (from source)
 
@@ -109,15 +134,44 @@ Runtime bridge map changes (`/bridge link`) are persisted to
 `chatto-bridge.db` in the working directory and survive restart.
 The `BRIDGE_MAP` env var always takes precedence over the persisted file.
 
-The `/bridge link` command supports interactive room discovery:
+The `/bridge link` command accepts a Chatto room ID or room URL and links
+it after verifying the room exists on the server (a case-insensitive ID
+match is tried as a fallback); input that matches no room opens an
+interactive room picker using the input as a name/ID search filter:
+
 - `/bridge link` — browse and select a Chatto room
-- `/bridge link <search>` — filter rooms by name
-- `/bridge link <ulid>` or `/bridge link <url>` — direct link
+- `/bridge link <room id or url>` — link directly (verified against the
+  room list; unknown IDs fall back to the picker)
+- `/bridge link <text>` — filter rooms by name or ID
+
+Other commands:
+
+- `/bridge unlink` — remove the link for the current channel
+- `/bridge list` — show all active bridge links
+- `/bridge forward_bots [true|false]` — toggle mirroring of other apps and
+  webhooks from Discord into Chatto (off by default)
 
 Commands are registered guild-scoped for `DISCORD_GUILD_ID` and require the
 "Manage Server" permission to invoke. If they do not appear after inviting
 the bot, hard-refresh your Discord client and verify the invite includes the
 `applications.commands` scope.
+
+## How bridging works
+
+- **Chatto → Discord**: the bridge tails Chatto's NATS event stream, and
+  for each `message_posted` event fetches the decrypted message via the
+  ConnectRPC API, then posts it to the linked Discord channel through a
+  per-channel webhook carrying the author's name and avatar.
+- **Discord → Chatto**: inbound Discord messages are posted to the linked
+  Chatto room via `ChattoClient.post_message`, with attachments uploaded
+  first (`upload_attachment`) and passed as `attachment_asset_ids`.
+- **Reply propagation**: both sides maintain a persistent message-link
+  table mapping each bridged message to its counterpart ID. Discord
+  replies resolve to real Chatto replies through this table; Chatto
+  replies are rendered as block quotes in Discord (webhooks cannot set
+  `message_reference`).
+- **Edit propagation**: the same link table lets edits on either side
+  update the counterpart message in place.
 
 ## Chatto NATS subjects consumed
 
@@ -132,7 +186,8 @@ event tokens (`message_posted`, `message_edited`, `reaction_added`, …).
 ## Fork changes
 
 Relative to upstream, this fork fixes compatibility with recent Chatto
-versions (tested against `v0.5.0-beta.15`) and Python 3.12:
+versions (tested against `v0.5.0-beta.15`) and Python 3.12, and adds the
+features listed under [Features](#features):
 
 - **Proto namespace**: Chatto restructured protos from `chatto.core.v1` to
   `chatto.core.evt.v1`. `scripts/generate_pb.sh` now fetches the full
@@ -153,6 +208,21 @@ versions (tested against `v0.5.0-beta.15`) and Python 3.12:
   decrypted message through the ConnectRPC API via `ChattoClient.get_message`
   instead of reading the NATS payload. Author display names resolve through
   `batch_get_users`; echoes of the bridge's own posts are suppressed.
+- **Replies**: Discord replies become real Chatto replies via
+  `post_message(in_reply_to=...)`, with the reply-ping mention Discord
+  pins into reply content stripped. Chatto replies are rendered as
+  `> **author**: snippet` quotes in Discord.
+- **Edits**: a persistent message-link table maps bridged messages to
+  their counterparts on both platforms; `on_message_edit` and Chatto
+  `message_edited` events update the counterpart in place. Rows the
+  bridge did not author are excluded from webhook edits, since webhooks
+  can only edit their own messages.
+- **Discord → Chatto attachments**: attachments are downloaded (size-capped),
+  staged in temp files, uploaded via `ChattoClient.upload_attachment`, and
+  posted with `attachment_asset_ids`. Skipped or failed uploads are noted
+  in the message body instead of silently disappearing.
+- **Chatto avatars in Discord**: forwarded messages include the author's
+  avatar URL (resolved via `batch_get_users`) as the webhook avatar.
 - **Docker**: adds a multi-stage `Dockerfile` (non-root runtime, pinned
   `CHATTO_REF` build arg) and a compose service definition.
 
@@ -168,17 +238,19 @@ see `[tool.setuptools.package-dir]` in `pyproject.toml`.
 /
 ├── chatto_bridge/            # shared, imported as `chatto_bridge`
 │   ├── events.py             # RoomEvent, subject parser, protobuf decoder
+│   ├── engine.py             # Chatto client, session recovery, message posting
+│   ├── mapping.py            # room ↔ channel map, settings, message-link table
 │   └── _pb/                  # generated chatto.core.evt.v1 bindings (gitignored)
 ├── discord/                  # imported as `chatto_bridge.discord`
 │   ├── __main__.py           # entrypoint (also the `chatto-bridge` script)
 │   ├── bot.py                # commands.Bot subclass; loads cogs
 │   ├── config.py             # env → typed config
-│   ├── mapping.py            # room ↔ discord channel map
 │   └── cogs/
 │       ├── nats_listener.py       # subscribe live.evt.room.>, dispatch to bot
 │       ├── chatto_to_discord.py   # forward chatto events to discord webhooks
 │       ├── discord_to_chatto.py   # forward discord messages via chattolib
-│       └── admin.py               # /bridge link|unlink|list slash commands
+│       ├── room_resolver.py       # room ID/URL resolution
+│       └── admin.py               # /bridge link|unlink|list|forward_bots commands
 ├── slack/                    # imported as `chatto_bridge.slack` (placeholder)
 ├── proto/                    # vendored chatto.core.evt.v1 protos (gitignored)
 ├── scripts/generate_pb.sh    # fetches protos + runs protoc
