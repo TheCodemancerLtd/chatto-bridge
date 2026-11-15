@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+
+from chatto_bridge.discord.bot import ChattoBridgeBot
+from chatto_bridge.discord.config import DiscordConfig
 
 from chatto_bridge.engine import BridgeEngine
 from chatto_bridge.plugin import BridgePlugin
-from discord.config import DiscordConfig
-
-if TYPE_CHECKING:
-    from discord.bot import ChattoBridgeBot
 
 log = logging.getLogger(__name__)
 
