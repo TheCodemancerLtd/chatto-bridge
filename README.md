@@ -6,7 +6,7 @@
 
 > **This is a fork** of [TheCodemancerLtd/chatto-bridge](https://github.com/TheCodemancerLtd/chatto-bridge),
 > adapted to work against recent Chatto versions (tested with
-> `v0.5.0-beta.15`). See [Fork changes](#fork-changes) for details.
+> `v0.5.0`). See [Fork changes](#fork-changes) for details.
 
 ## Features
 
