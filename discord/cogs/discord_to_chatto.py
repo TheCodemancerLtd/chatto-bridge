@@ -13,12 +13,20 @@ known Chatto counterpart in the link table, its ID is passed as `in_reply_to`,
 and the `<@id>` ping the Discord client pins into reply content is stripped.
 When the reply target is unknown (old message, never bridged), the raw mention
 survives in the text — it's the only remaining context.
+
+Discord attachments are forwarded as real Chatto attachments: each attachment
+is downloaded (within a size cap), staged in a temp file, and handed to the
+engine, which uploads it via `ChattoClient.upload_attachment()` and includes
+the resulting asset IDs in `post_message(attachment_asset_ids=...)`. The
+engine owns the temp files from that point and deletes them after upload.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
+import tempfile
 
 from chatto_bridge.discord.bot import ChattoBridgeBot
 
@@ -32,6 +40,12 @@ SETTING_KEY = "forward_bots"
 # The mention the Discord client pins at the front of a reply's content,
 # e.g. "<@494419246999142401> some text" (optionally with a `!` discriminator).
 _REPLY_PING_RE = re.compile(r"^<@!?(\d+)>\s*")
+
+# Attachments above this size are skipped (bytes). Discord's own non-Nitro
+# upload limit is 25 MiB; staying at 20 MiB keeps uploads comfortable on a
+# small host and avoids pointless buffering of huge files.
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_ATTACHMENTS_PER_MESSAGE = 10
 
 
 class DiscordToChatto(commands.Cog):
@@ -121,6 +135,62 @@ class DiscordToChatto(commands.Cog):
             return message.content or ""
         return content[m.end():]
 
+    async def _stage_attachments(self, message: discord.Message) -> list[tuple[str, str, str]]:
+        """Download message attachments into temp files for the engine to upload.
+
+        Returns a list of (file_path, filename, content_type) tuples. The
+        engine deletes the temp files after uploading them. Oversized or
+        undownloadable attachments are skipped with a log line and a note
+        appended to the body by the caller.
+        """
+        staged: list[tuple[str, str, str]] = []
+        skipped_notes: list[str] = []
+
+        for att in message.attachments[:MAX_ATTACHMENTS_PER_MESSAGE]:
+            if att.size > MAX_ATTACHMENT_BYTES:
+                log.warning(
+                    "attachment %s (%s) is %d bytes, above the %d byte cap; skipping",
+                    att.id,
+                    att.filename,
+                    att.size,
+                    MAX_ATTACHMENT_BYTES,
+                )
+                skipped_notes.append(f"[attachment: {att.filename} — too large to forward]")
+                continue
+            try:
+                data = await att.read()
+            except Exception:
+                log.exception("failed to download attachment %s (%s)", att.id, att.filename)
+                skipped_notes.append(f"[attachment: {att.filename} — download failed]")
+                continue
+
+            suffix = os.path.splitext(att.filename)[1] or ".bin"
+            tmp = tempfile.NamedTemporaryFile(
+                prefix="bridge-attach-", suffix=suffix, delete=False
+            )
+            try:
+                tmp.write(data)
+            finally:
+                tmp.close()
+            staged.append((tmp.name, att.filename, att.content_type or ""))
+            log.info(
+                "staged attachment %s (%s, %d bytes) at %s",
+                att.id,
+                att.filename,
+                att.size,
+                tmp.name,
+            )
+
+        extra = message.attachments[MAX_ATTACHMENTS_PER_MESSAGE:]
+        if extra:
+            skipped_notes.append(
+                f"[attachments: {len(extra)} more omitted — per-message limit]"
+            )
+
+        if skipped_notes:
+            staged.append(("", "\n".join(skipped_notes), ""))
+        return staged
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         # The bridge's own output is always suppressed (loop protection);
@@ -140,6 +210,14 @@ class DiscordToChatto(commands.Cog):
         if in_reply_to is not None:
             content = self._strip_reply_ping(message)
 
+        attachments: list[tuple[str, str, str]] = []
+        if message.attachments:
+            attachments = await self._stage_attachments(message)
+            # A body that is only skipped-attachment notes would otherwise
+            # post as the author prefix with nothing else; ensure a base body.
+            if not content and attachments:
+                content = "(attachment)"
+
         self.bot.engine.register_inbound(
             "discord",
             message.channel.id,
@@ -147,6 +225,7 @@ class DiscordToChatto(commands.Cog):
             message.author.display_name,
             remote_message_id=str(message.id),
             in_reply_to=in_reply_to,
+            attachments=attachments,
         )
 
     @commands.Cog.listener()
