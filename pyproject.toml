@@ -25,8 +25,8 @@ classifiers = [
     "Framework :: AsyncIO",
 ]
 dependencies = [
-    "discord.py>=2.4",
-    "chattolib>=0.5.0b20",
+    "discord.py>=2.7",
+    "chattolib>=0.5.0",
     "nats-py>=2.9",
     "protobuf>=5.28",
     "python-dotenv>=1.0",
