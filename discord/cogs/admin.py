@@ -22,7 +22,7 @@ class Admin(commands.Cog):
         name="bridge",
         description="Manage the Discord ↔ Chatto bridge.",
         #comment below to access command without manage_server permisison
-        #default_permissions=discord.Permissions(manage_guild=True),
+        default_permissions=discord.Permissions(manage_guild=True),
     )
 
     def __init__(self, bot: ChattoBridgeBot) -> None:
