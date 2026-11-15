@@ -7,7 +7,9 @@ RUN apt-get update \
 WORKDIR /src
 COPY . .
 
-ARG CHATTO_REF=main
+# Leave empty to build against the Chatto tag pinned in scripts/generate_pb.sh;
+# override (e.g. --build-arg CHATTO_REF=v0.6.0) when tracking a new release.
+ARG CHATTO_REF=
 RUN chmod +x scripts/generate_pb.sh && CHATTO_REF="${CHATTO_REF}" ./scripts/generate_pb.sh
 
 RUN pip wheel --no-cache-dir --wheel-dir /wheels .

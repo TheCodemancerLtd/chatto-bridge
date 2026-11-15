@@ -221,10 +221,6 @@ class BridgeEngine:
                 notes.append(filename)
                 continue
 
-            # NOTE: upload_attachment returns an Asset; the ID field is
-            # assumed to be `.id` — verify with:
-            #   python -c "from chattolib import Asset; \
-            #              print([a for a in dir(Asset) if not a.startswith('_')])"
             try:
                 asset = await self.call_chatto(
                     lambda c: c.upload_attachment(

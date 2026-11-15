@@ -4,10 +4,6 @@
 [discord.py](https://discordpy.readthedocs.io/) (cog system) and
 [chattolib](https://pypi.org/project/chattolib/).
 
-> **This is a fork** of [TheCodemancerLtd/chatto-bridge](https://github.com/TheCodemancerLtd/chatto-bridge),
-> adapted to work against recent Chatto versions (currently tested with
-> `v0.5.0`). See [Fork changes](#fork-changes) for details.
-
 ## Features
 
 - **Bidirectional message forwarding** between linked Chatto rooms and
@@ -51,9 +47,9 @@ message through the ConnectRPC API as the bot account
 docker build -t chatto-bridge .
 ```
 
-No Chatto version pinning is required — the bridge tracks the current
-Chatto release and the protobuf bindings are generated accordingly at
-build time.
+The protobuf bindings are generated at build time from the Chatto tag
+pinned in `scripts/generate_pb.sh` (currently `v0.5.0`). Pass
+`--build-arg CHATTO_REF=<tag>` to build against a different release.
 
 Minimal `docker-compose.yml` snippet (place the bridge in the same compose
 project as Chatto so service-name DNS resolves):
@@ -89,10 +85,10 @@ pip install -e ".[dev]"
 bash scripts/generate_pb.sh
 ```
 
-`scripts/generate_pb.sh` fetches the full proto tree from
-[`chattocorp/chatto`](https://github.com/chattocorp/chatto), pulls the
-`buf/validate` dependency on demand, and runs `protoc` with the
-well-known-types include path.
+`scripts/generate_pb.sh` fetches the `chatto.core.evt.v1` proto tree from
+[`chattocorp/chatto`](https://github.com/chattocorp/chatto) at a pinned
+release tag (override with `CHATTO_REF=<tag>`), wipes and regenerates the
+bindings, and pulls the `buf/validate` dependency only if a proto imports it.
 
 ## Configure
 
@@ -179,34 +175,21 @@ JetStream consumer state has to be maintained. Payloads are the
 See [`docs/nats.md`](docs/nats.md) for the current list of relevant
 event tokens (`message_posted`, `message_edited`, `reaction_added`, …).
 
-## Fork changes
+## Implementation notes
 
-Relative to upstream, this fork fixes compatibility with recent Chatto
-versions (currently tested against `v0.5.0`) and Python 3.12, and adds the
-features listed under [Features](#features):
-
-- **Proto namespace**: Chatto restructured protos from `chatto.core.v1` to
-  `chatto.core.evt.v1`. `scripts/generate_pb.sh` fetches the full
-  recursive proto tree (surviving directory reshuffles) and pulls the
-  `buf/validate` + well-known-type dependencies.
-- **No version pinning**: unlike upstream, no `CHATTO_REF` build argument
-  is needed — protobuf bindings are generated from the current Chatto
-  release, so the bridge follows Chatto without manual version bumps.
-- **Python 3.12**: `importlib.metadata.entry_points()` no longer returns a
-  dict; the plugin loader uses `.select(group=...)`.
-- **Import shadowing**: the `discord/` source tree is remapped to
-  `chatto_bridge.discord` at install time, so intra-package imports use the
-  installed name, and `ChattoBridgeBot` is imported at runtime, not just
-  under `TYPE_CHECKING`.
+- **Authentication**: chattolib >= 0.5.0b5 is bot-only. `CHATTO_BOT_KEY` is
+  used directly as a bearer token; there is no login round-trip and no
+  session to refresh, so an auth failure means the key is wrong or revoked.
+- **Encrypted message bodies**: Chatto v0.5 reserves the `body` field on
+  `message_posted` (text travels per-user-encrypted in a separate
+  `message_body` event), so the Chatto → Discord direction fetches the
+  decrypted message through the ConnectRPC API via `ChattoClient.get_message`
+  instead of reading the NATS payload. Author display names and avatars
+  resolve through `batch_get_users` (cached per user); echoes of the
+  bridge's own posts are suppressed.
 - **Namespace collision**: chattolib ships its own generated `chatto`
   package; the bridge merges its `_pb/chatto` tree into the existing
   package's `__path__` so `chatto.core.evt.v1` resolves at runtime.
-- **Encrypted message bodies**: Chatto v0.5 reserves the `body` field on
-  `message_posted` (text travels per-user-encrypted in a separate
-  `message_body` event), so the Chatto → Discord direction now fetches the
-  decrypted message through the ConnectRPC API via `ChattoClient.get_message`
-  instead of reading the NATS payload. Author display names resolve through
-  `batch_get_users`; echoes of the bridge's own posts are suppressed.
 - **Replies**: Discord replies become real Chatto replies via
   `post_message(in_reply_to=...)`, with the reply-ping mention Discord
   pins into reply content stripped. Chatto replies are rendered as
@@ -220,10 +203,10 @@ features listed under [Features](#features):
   staged in temp files, uploaded via `ChattoClient.upload_attachment`, and
   posted with `attachment_asset_ids`. Skipped or failed uploads are noted
   in the message body instead of silently disappearing.
-- **Chatto avatars in Discord**: forwarded messages include the author's
-  avatar URL (resolved via `batch_get_users`) as the webhook avatar.
-- **Docker**: adds a multi-stage `Dockerfile` (non-root runtime) and a
-  compose service definition.
+
+Replies, edits, attachments, avatars, the `/bridge forward_bots` toggle and
+the Docker build were contributed by
+[Alfredolin's fork](https://forgejo.hel.alfredolin.eu/Alfredolin/chatto-bridge).
 
 ## Layout
 

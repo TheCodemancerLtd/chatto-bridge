@@ -49,6 +49,9 @@ class ChattoToDiscord(commands.Cog):
         # Chatto user id of the bridge's own bot account, resolved lazily.
         # Used to avoid echoing bridged Discord messages back into Discord.
         self._self_user_id: str | None = None
+        # Cache Chatto user id -> (display_name, avatar_url) so a chatty
+        # author does not cost one directory RPC per forwarded message.
+        self._identities: dict[str, tuple[str, str | None]] = {}
 
     @commands.Cog.listener()
     async def on_chatto_room_event(self, event: RoomEvent) -> None:
@@ -219,10 +222,6 @@ class ChattoToDiscord(commands.Cog):
         as a block quote above the forwarded text instead. Returns None for
         plain, non-reply messages.
         """
-        # NOTE: field name assumed to be `in_reply_to` on the Message
-        # returned by get_message — verify with:
-        #   python -c "import dataclasses; from chattolib import Message; \
-        #              print([f.name for f in dataclasses.fields(Message)])"
         in_reply_to = getattr(message, "in_reply_to", None)
         if not in_reply_to:
             return None
@@ -264,6 +263,9 @@ class ChattoToDiscord(commands.Cog):
         """Best-effort (display_name, avatar_url) for a Chatto user id."""
         if not actor_id:
             return "chatto", None
+        cached = self._identities.get(actor_id)
+        if cached is not None:
+            return cached
         try:
             members = await self.bot.engine.call_chatto(
                 lambda c: c.batch_get_users([actor_id])
@@ -289,7 +291,10 @@ class ChattoToDiscord(commands.Cog):
         raw_avatar = getattr(user, "avatar_url", None)
         avatar_url = str(raw_avatar) if raw_avatar else None
 
-        return display_name or actor_id, avatar_url
+        identity = (display_name or actor_id, avatar_url)
+        if display_name:
+            self._identities[actor_id] = identity
+        return identity
 
     async def _get_webhook(self, channel_id: int) -> discord.Webhook | None:
         cached = self._webhooks.get(channel_id)
