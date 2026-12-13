@@ -133,7 +133,7 @@ class DiscordToChatto(commands.Cog):
             # Leading mention points at someone else — typed by the user,
             # not pinned by the reply UI. Keep it.
             return message.content or ""
-        return content[m.end():]
+        return content[m.end() :]
 
     async def _stage_attachments(self, message: discord.Message) -> list[tuple[str, str, str]]:
         """Download message attachments into temp files for the engine to upload.
@@ -165,9 +165,7 @@ class DiscordToChatto(commands.Cog):
                 continue
 
             suffix = os.path.splitext(att.filename)[1] or ".bin"
-            tmp = tempfile.NamedTemporaryFile(
-                prefix="bridge-attach-", suffix=suffix, delete=False
-            )
+            tmp = tempfile.NamedTemporaryFile(prefix="bridge-attach-", suffix=suffix, delete=False)
             try:
                 tmp.write(data)
             finally:
@@ -183,9 +181,7 @@ class DiscordToChatto(commands.Cog):
 
         extra = message.attachments[MAX_ATTACHMENTS_PER_MESSAGE:]
         if extra:
-            skipped_notes.append(
-                f"[attachments: {len(extra)} more omitted — per-message limit]"
-            )
+            skipped_notes.append(f"[attachments: {len(extra)} more omitted — per-message limit]")
 
         if skipped_notes:
             staged.append(("", "\n".join(skipped_notes), ""))
@@ -271,6 +267,7 @@ class DiscordToChatto(commands.Cog):
                 room_id,
                 chatto_message_id,
             )
+
 
 async def setup(bot: ChattoBridgeBot) -> None:
     await bot.add_cog(DiscordToChatto(bot))

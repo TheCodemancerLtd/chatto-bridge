@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+
 class ChattoBridgeBot(commands.Bot):
     """Discord bot that delegates Chatto and bridge map access to the engine."""
 

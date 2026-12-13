@@ -26,7 +26,7 @@ classifiers = [
 ]
 dependencies = [
     "discord.py>=2.7",
-    "chattolib>=0.5.0",
+    "chattolib>=0.6.1",
     "nats-py>=2.9",
     "protobuf>=5.28",
     "python-dotenv>=1.0",

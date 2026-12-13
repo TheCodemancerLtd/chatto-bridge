@@ -296,12 +296,7 @@ class BridgeEngine:
             log.exception("failed to post to chatto room %s", room_id)
             return
 
-        if (
-            message is None
-            or platform is None
-            or channel_id is None
-            or remote_message_id is None
-        ):
+        if message is None or platform is None or channel_id is None or remote_message_id is None:
             return
 
         self._bridge_map.store_message_link(

@@ -19,6 +19,7 @@ from threading import RLock
 
 log = logging.getLogger(__name__)
 
+
 class Persistence:
     """SQLite-backed storage for the bridge map and settings.
 
@@ -111,10 +112,7 @@ class Persistence:
             "PRIMARY KEY (room_id, chatto_message_id, platform))"
         )
         # Migration for databases created before the origin column existed.
-        cols = [
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(message_links)").fetchall()
-        ]
+        cols = [row[1] for row in self._conn.execute("PRAGMA table_info(message_links)").fetchall()]
         if "origin" not in cols:
             log.info("migrating message_links: adding origin column")
             self._conn.execute(
@@ -287,6 +285,7 @@ class Persistence:
     def delete_old_messages(self, older_than_seconds: int = 86400 * 7) -> int:
         """Delete message links older than threshold (default: 7 days). Returns count."""
         import time
+
         cutoff = int(time.time()) - older_than_seconds
         cursor = self._conn.execute(
             "DELETE FROM message_links WHERE created_at < ?",
@@ -298,8 +297,10 @@ class Persistence:
     def close(self) -> None:
         self._conn.close()
 
+
 def _is_int(value: str) -> bool:
     return value.isdigit()
+
 
 class BridgeMap:
     def __init__(
@@ -440,9 +441,7 @@ class BridgeMap:
         (origin='discord'); both have a Chatto counterpart to reply to.
         """
         if self._persist is not None:
-            return self._persist.get_any_chatto_message_id(
-                platform, channel_id, remote_message_id
-            )
+            return self._persist.get_any_chatto_message_id(platform, channel_id, remote_message_id)
         return None
 
     def get_any_discord_message_id(
@@ -453,9 +452,7 @@ class BridgeMap:
     ) -> str | None:
         """Return the platform message ID for a Chatto message, any origin."""
         if self._persist is not None:
-            return self._persist.get_any_discord_message_id(
-                room_id, chatto_message_id, platform
-            )
+            return self._persist.get_any_discord_message_id(room_id, chatto_message_id, platform)
         return None
 
     # -- lookup -------------------------------------------------------------

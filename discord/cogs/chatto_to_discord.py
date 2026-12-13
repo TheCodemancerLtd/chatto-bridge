@@ -40,6 +40,7 @@ WEBHOOK_NAME = "chatto-bridge"
 
 _QUOTE_SNIPPET_MAX = 120
 
+
 class ChattoToDiscord(commands.Cog):
     def __init__(self, bot: ChattoBridgeBot) -> None:
         self.bot = bot
@@ -166,9 +167,7 @@ class ChattoToDiscord(commands.Cog):
                 lambda c: c.get_message(event.room_id, message_id)
             )
         except Exception:
-            log.exception(
-                "failed to fetch edited message %s/%s via API", event.room_id, message_id
-            )
+            log.exception("failed to fetch edited message %s/%s via API", event.room_id, message_id)
             return
 
         if message is None:
@@ -267,9 +266,7 @@ class ChattoToDiscord(commands.Cog):
         if cached is not None:
             return cached
         try:
-            members = await self.bot.engine.call_chatto(
-                lambda c: c.batch_get_users([actor_id])
-            )
+            members = await self.bot.engine.call_chatto(lambda c: c.batch_get_users([actor_id]))
         except Exception:
             log.debug("could not resolve identity for %s", actor_id, exc_info=True)
             return actor_id, None
@@ -324,6 +321,7 @@ class ChattoToDiscord(commands.Cog):
             return None
         self._webhooks[channel_id] = created
         return created
+
 
 async def setup(bot: ChattoBridgeBot) -> None:
     await bot.add_cog(ChattoToDiscord(bot))

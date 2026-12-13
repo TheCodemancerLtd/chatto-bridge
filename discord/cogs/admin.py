@@ -21,7 +21,7 @@ class Admin(commands.Cog):
     bridge_group = app_commands.Group(
         name="bridge",
         description="Manage the Discord ↔ Chatto bridge.",
-        #comment below to access command without manage_server permisison
+        # comment below to access command without manage_server permisison
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
@@ -116,9 +116,7 @@ class Admin(commands.Cog):
         try:
             rooms = await self.bot.engine.call_chatto(lambda c: c.list_rooms())
         except Exception:
-            log.warning(
-                "link: could not fetch room list to resolve %r", room_id, exc_info=True
-            )
+            log.warning("link: could not fetch room list to resolve %r", room_id, exc_info=True)
             return None
 
         for entry in rooms:
@@ -271,10 +269,7 @@ class Admin(commands.Cog):
         name="forward_bots",
         description="Toggle mirroring other apps/webhooks into Chatto.",
     )
-    @app_commands.describe(
-        state="Omit to show the current setting, or set true/false"
-    )
-
+    @app_commands.describe(state="Omit to show the current setting, or set true/false")
     async def forward_bots(
         self,
         interaction: discord.Interaction,
@@ -292,6 +287,7 @@ class Admin(commands.Cog):
             f"Forwarding other apps/webhooks is now **{'ON' if state else 'OFF'}**.",
             ephemeral=True,
         )
+
 
 async def setup(bot: ChattoBridgeBot) -> None:
     await bot.add_cog(Admin(bot))
